@@ -372,6 +372,82 @@ index ad7eecb..a4bdef5 100644
  		kprintf("KASLR slide: 0x%016lx dynamic\n", vm_kernel_slide);
  		if (vm_kernel_slide != ((vm_offset_t)args->kslide)) {
  			panic("Kernel base inconsistent with slide - rebased?");
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index 186f466..4a4f79e 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -55,6 +55,17 @@
+ #include <i386/bit_routines.h>
+ #if CONFIG_MCA
+ #include <i386/machine_check.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
++static uint64_t lapic_h_deadline;	/* hosted: the TSC-deadline MSR is a variable (config reads it back until non-zero) */
++static inline uint64_t lapic_h_rdmsr64(uint32_t m) { return linux64_hook ? (m == 0x6e0 ? lapic_h_deadline : 0) : rdmsr64(m); }
++static inline void lapic_h_wrmsr64(uint32_t m, uint64_t v) { if (!linux64_hook) { wrmsr64(m, v); } else if (m == 0x6e0) { lapic_h_deadline = v; } }
++#undef rdmsr
++#undef wrmsr
++#define rdmsr64 lapic_h_rdmsr64
++#define wrmsr64 lapic_h_wrmsr64
++#define rdmsr(m, l, h) do { uint64_t _v = lapic_h_rdmsr64(m); (l) = (uint32_t)_v; (h) = (uint32_t)(_v >> 32); } while (0)
++#define wrmsr(m, l, h) lapic_h_wrmsr64((m), ((uint64_t)(h) << 32) | (uint32_t)(l))
+ #endif
+ 
+ #include <sys/kdebug.h>
+@@ -299,6 +310,11 @@ lapic_reinit(bool for_wake)
+ 	boolean_t       is_lapic_enabled;
+ 	boolean_t       is_local_x2apic;
+ 
++/* LINUX64-X86 */
++	if (linux64_hook) {
++		return;
++	}
++
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_boot_processor = (lo & MSR_IA32_APIC_BASE_BSP) != 0;
+ 	is_lapic_enabled  = (lo & MSR_IA32_APIC_BASE_ENABLE) != 0;
+@@ -364,6 +380,14 @@ lapic_init_slave(void)
+ #endif
+ }
+ 
++/* LINUX64-X86 */
++static void lapic_h_init(void) {}
++static uint32_t lapic_h_read(lapic_register_t r) { (void)r; return 0; }
++static void lapic_h_write(lapic_register_t r, uint32_t v) { (void)r; (void)v; }
++static uint64_t lapic_h_read_icr(void) { return 0; }
++static void lapic_h_write_icr(uint32_t d, uint32_t c) { (void)d; (void)c; }
++static lapic_ops_table_t lapic_hosted_ops = { lapic_h_init, lapic_h_read, lapic_h_write, lapic_h_read_icr, lapic_h_write_icr };
++
+ void
+ lapic_init(void)
+ {
+@@ -372,6 +396,14 @@ lapic_init(void)
+ 	boolean_t       is_boot_processor;
+ 	boolean_t       is_lapic_enabled;
+ 
++	if (linux64_hook) {
++		lapic_ops = &lapic_hosted_ops;
++		lapic_cpu_map_init();
++		lapic_cpu_map(0, 0);
++		current_cpu_datap()->cpu_phys_number = 0;
++		return;
++	}
++
+ 	/* Examine the local APIC state */
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_boot_processor = (lo & MSR_IA32_APIC_BASE_BSP) != 0;
+@@ -665,6 +697,11 @@ lapic_configure(bool for_wake)
+ {
+ 	int     value;
+ 
++/* LINUX64-X86 */
++	if (linux64_hook) {
++		return;
++	}
++
+ 	if (lapic_error_time_threshold == 0 && cpu_number() == 0) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC >> 2, &lapic_error_time_threshold);
+ 		if (!PE_parse_boot_argn("lapic_dont_panic", &lapic_dont_panic, sizeof(lapic_dont_panic))) {
 diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
 index d7e433d..8c16c22 100644
 --- a/osfmk/i386/machine_routines.c
@@ -463,6 +539,32 @@ index bb1900a..228ad53 100644
  	esdeadline = my_cpu->rtclock_timer.queue.earliest_soft_deadline;
  	ehdeadline = my_cpu->rtclock_timer.deadline;
  /* Determine if pending timers exist */
+diff --git a/osfmk/i386/proc_reg.h b/osfmk/i386/proc_reg.h
+index 62cd9b2..b0ae9ec 100644
+--- a/osfmk/i386/proc_reg.h
++++ b/osfmk/i386/proc_reg.h
+@@ -449,8 +449,20 @@ stac(void)
+ #define rdmsr(msr, lo, hi) \
+ 	__asm__ volatile("rdmsr" : "=a" (lo), "=d" (hi) : "c" (msr))
+ 
++/* LINUX64-X86 */
++extern unsigned long linux64_hook;
++static inline int
++linux64_msr_write_ok(uint32_t msr)
++{
++	return !linux64_hook || msr == 0xc0000100 || msr == 0xc0000101 || msr == 0xc0000102;
++}
++
+ #define wrmsr(msr, lo, hi) \
+-	__asm__ volatile("wrmsr" : : "c" (msr), "a" (lo), "d" (hi))
++	do { \
++		if (linux64_msr_write_ok(msr)) { \
++			__asm__ volatile("wrmsr" : : "c" (msr), "a" (lo), "d" (hi)); \
++		} \
++	} while (0)
+ 
+ #define rdtsc(lo, hi) \
+ 	__asm__ volatile("lfence; rdtsc" : "=a" (lo), "=d" (hi))
 diff --git a/osfmk/i386/rtclock.c b/osfmk/i386/rtclock.c
 index 09fdf59..cfde933 100644
 --- a/osfmk/i386/rtclock.c

@@ -749,3 +749,9 @@ that names the missing KPI. This is mechanical, no per-kext knowledge needed.
 - **Known remaining host hazards before `HOST_OK=1`:** PAT (XNU expects the default PAT; Linux's differs at entries 1 and 5, matters for
   WC/WT mappings), debug registers and DR7, MXCSR/x87 state, MP paths (`cpus=1`, no AP start), the NMI handler. The first real-CPU run
   should use `cpus=1`, no devices, a short `kmax`, and the fsynced log.
+
+**Verified in the VM with the host-safety layer actually applied** (an earlier "still idle" result was invalid: `apply-linux64-x86.py` had
+silently aborted at a stale anchor, so the APIC/MSR edits were not in the tree; `iter.sh` now stops on an apply failure). Result: XNU idles
+~1000 times (hosted timers via `LINUX64_CALL_IDLE`) for ~1.8 s of guest time until `idle_max`, `xnu.ko` returns 0, and Linux then keeps
+working: TSC calibration finishes mid-run, later syscalls work, clean power-off. The TSC-deadline MSR is a shadow variable when hosted
+(the config routine reads it back until non-zero).
