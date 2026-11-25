@@ -705,3 +705,29 @@ Result: XNU boots through IOKit power management and reaches its idle loop ("XNU
   no kernelcache/kexts for x86; kexts would have to come from `payloadv2` (patch format) or be built from source.
 - **Host safety.** XNU still programs the real APIC (TSC deadline timer enabled) and has MP/ACPI paths without hosted guards; the
   host script stays behind `HOST_OK=1`.
+
+## Tahoe x86_64 donor contents (2026-11-25, verified)
+
+`~/Downloads/InstallAssistant (1).pkg` -> `SharedSupport.dmg` -> asset zip (25G342 / 26.7.3). Its `payloadv2/payload.NNN` files are pbzx
+streams of an Apple Archive (YAA1) of the OS file tree; `tools/x86/yaa.py list|grab` streams it without extracting everything
+(458,715 entries; the whole listing takes about 4 minutes). Extracted so far to `~/xnulinux-build/tahoe/root/`:
+
+| File | Notes |
+|---|---|
+| `System/Library/Kernels/kernel` | x86_64 MH_EXECUTE, 19 MB (Apple's RELEASE kernel; ours is built from source) |
+| `System/Library/KernelCollections/BootKernelExtensions.kc` | x86_64 MH_FILESET, 204 entries incl. `com.apple.kernel` (0xffffff80002e8000), `com.apple.filesystems.apfs`, IOStorageFamily, AppleACPIPlatform; chained fixups format 11 (x86_64 kernel cache), pages 0x1000 |
+| `.../SystemKernelExtensions.kc` | x86_64, 369 MB (the rest of the kexts) |
+| asset `AssetData/usr/standalone/update/ramdisk/x86_64SURamDisk.dmg` | APFS, x86_64 `launchd`, `dyld`, `libSystem`, ~290 frameworks |
+
+`payloadv2/image_patches/cryptex-system-x86_64` and `basesystem_patches/x86_64BaseSystem.dmg` are binary patches against an installed
+system; the dyld shared cache and system volume are not whole files in this asset.
+
+### The x86 kernel-collection step (the next real work item)
+The arm64 route (`droidvm-src/scripts/kc-build.py`) builds an MH_FILESET from the source-built kernel plus Apple's kexts, re-encoding
+the kernel's pointers as chained fixups and rebinding what kept kexts reference in Apple's kernel (arm64e `b`/`bl` patching). The x86
+equivalent needs: (1) our kernel linked at the KC's kernel slots, (2) our kernel's relocations re-encoded as format-11 chained fixups,
+(3) kext references into Apple's kernel rebound to our kernel's symbols: chained pointers by symbol name, and any direct `call rel32` /
+RIP-relative references by disassembly (capstone/LLVM MC; not yet measured how many exist: x86 kexts normally go through GOT/stub
+slots, which would make this cheap), (4) i386_init to take a fileset KC (`PE_set_kc_header`, `kc_format = KCFormatFileset`), the
+device-tree `/chosen` entries for the root/ramdisk, and the module to load the collection, (5) AMFI/trustcache handling as in the arm path.
+Only after that can `apfs.kext` mount the SU ramdisk and `launchd` start.
