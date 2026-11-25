@@ -786,3 +786,5 @@ then place our kernel's segments at Apple's addresses (or shift the kext set), r
 Verified helper: `tahoe/vtdiff.py` (vtable size diff; 277/306 same size, rest mostly neighbour artefacts, slot-level check delegated).
 
 **Vtable ABI, slot level (`tools/x86/vtslots.py`, subagent-built):** all 306 kernel `__ZTV` vtables exist in both kernels with equal slot counts; 152 are identical and 154 differ only in slots Apple's export-only symtab cannot name; **0 order/count mismatches**. The earlier 8-byte size differences were artefacts of symbol-distance sizing. Limits: unnamed slots are unchecked, and this covers kernel vtables only (kext-defined classes are compiled together with the kexts). Not a proof of struct-layout compatibility.
+
+**RELEASE_X86_64 build (`KCFG=RELEASE ./build-xnu.sh`, same patches, 0 errors):** kernel segments end at span `0xf75000` from `0xffffff8000100000` (DEVELOPMENT: `0x17dc970`), which fits the `0x136c000` Apple leaves below the kext regions. Output `xnu12377/BUILD/obj/RELEASE_X86_64/kernel` (+`kernel.unstripped`). Not yet booted in the VM (iter.sh/build.sh still use DEVELOPMENT).
