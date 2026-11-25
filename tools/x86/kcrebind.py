@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: GPL-2.0-only
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """kcrebind: compute how the kexts of an Apple x86_64 MH_FILESET kernel collection
 must be rebound from Apple's com.apple.kernel to a different (source-built) x86_64 kernel.
 

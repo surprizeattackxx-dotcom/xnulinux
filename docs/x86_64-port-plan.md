@@ -755,3 +755,21 @@ silently aborted at a stale anchor, so the APIC/MSR edits were not in the tree; 
 ~1000 times (hosted timers via `LINUX64_CALL_IDLE`) for ~1.8 s of guest time until `idle_max`, `xnu.ko` returns 0, and Linux then keeps
 working: TSC calibration finishes mid-run, later syscalls work, clean power-off. The TSC-deadline MSR is a shadow variable when hosted
 (the config routine reads it back until non-zero).
+
+### Kext rebinding census, corrected (`tools/x86/kcrebind.py`, subagent-built, re-run and checked)
+`kcscan.py`'s 41,345 was an undercount (capstone stopped at the first undecodable byte); with skipdata the BootKC's 203 kexts have
+**191,327 direct call/jmp rel32 sites into kernel sections, 1,951 distinct targets; 1,950 resolve by name** from the KC kernel's symtab
+(the 1 left is a disassembly artefact inside IOHIDFamily). **All 1,950 exist by name in our source-built kernel**, as do all 1,382
+distinct targets of the **267,635 chained pointers** into the kernel (263,995 are vtable slots). `rewrite_calls` rewrites all 191,326 sites
+with 0 int32 overflows (checked by re-decoding every patched site; identity map is byte-identical). Dry run: 8 s.
+Chained fixups, format 11 as decoded empirically: field stride is 1 byte, `segment_offset` is relative to the `__TEXT` vmaddr
+(0xffffff8000200000) while pointer targets are 30-bit offsets from the lowest vmaddr (0xffffff8000100000, `__HIB`).
+Not yet done: rewriting the chained pointers (re-encode the offset); data targets (`___stack_chk_guard`, `_kOSBooleanFalse`) must be
+placed identically by the new KC layout.
+
+**Risk the name check does not cover: ABI drift.** Ours is `xnu-12377.121.6` DEVELOPMENT (Darwin 26.1.0); Apple's kernel in this collection is
+`xnu-12377.161.15.701.48` RELEASE (Darwin 25.6.0 label). Same major, but 40 point releases apart and a different config: struct layouts
+behind `MACH_ASSERT`/`DEVELOPMENT`, and C++ vtable slot order of IOKit classes, can differ while every symbol still exists. 263,995 of the
+chained pointers are vtable slots, so a slot-order mismatch would corrupt calls silently. Mitigations to try, in order: build our kernel as
+RELEASE_X86_64; diff class vtable symbol lists between the two kernels (the KC kernel symtab has the `__ZTV...` names); compare
+`sizeof`-sensitive structs the kexts touch.
