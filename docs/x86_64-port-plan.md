@@ -731,3 +731,11 @@ RIP-relative references by disassembly (capstone/LLVM MC; not yet measured how m
 slots, which would make this cheap), (4) i386_init to take a fileset KC (`PE_set_kc_header`, `kc_format = KCFormatFileset`), the
 device-tree `/chosen` entries for the root/ramdisk, and the module to load the collection, (5) AMFI/trustcache handling as in the arm path.
 Only after that can `apfs.kext` mount the SU ramdisk and `launchd` start.
+
+### Measured: how Apple's x86 kexts reach the kernel (`tools/x86/kcscan.py`, capstone)
+BootKernelExtensions.kc, 203 kexts, 863,974 instructions disassembled: **41,345 direct `call`/`jmp rel32` into kernel sections, 0 RIP-relative
+memory references into the kernel.** So the kexts' kernel calls are plain rel32 (no GOT/stub slots) and need rewriting when the kernel
+moves or changes; data references go through chained fixups (format 11). Builder design: map each target address -> Apple-kernel
+symbol (the KC's own symtab) -> our kernel's address (our symtab), rewrite the rel32 (must stay within +-2 GiB: keep the collection and
+the kernel in one region), and rebind format-11 chained targets by the same symbol map; symbols our kernel lacks get a trapping stub
+that names the missing KPI. This is mechanical, no per-kext knowledge needed.
