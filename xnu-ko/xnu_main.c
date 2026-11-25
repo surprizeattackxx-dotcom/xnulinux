@@ -312,6 +312,7 @@ static int run_m1(void)
 }
 
 /* ---- M2a ---- */
+static u64_t xnu_slide_dbg;	/* image slide, for the panic stack dump */
 #define XNU_FAKE_PHYS 0x800000000ULL	/* XNU's view of the region's first byte */
 #define BOOT_LINE 1024
 
@@ -832,6 +833,34 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		logs_alert("xnu: XNU panic:");
 		logs_alert(m);
 		logkv("xnu: panic caller", a2);
+#ifdef CONFIG_X86_64
+		{	/* x86: the frame-pointer chain is often broken by frameless leaf routines; list every word on this stack that points
+			 * into the kernel image (the host script symbolizes them with the slide printed here) */
+			unsigned long *sp = __builtin_frame_address(0);
+			unsigned long end = ((unsigned long)sp & ~0xfffUL) + 0x1000, n = 0;
+			{	/* the trapped context's RSP is in the message ("RSP: 0x...."): scan that thread stack instead */
+				unsigned long fr = 0; unsigned k;
+
+				for (k = 0; m[k] && k + 7 < sizeof(m); k++)
+					if (m[k] == 'R' && m[k+1] == 'S' && m[k+2] == 'P' && m[k+3] == ':' && m[k+5] == '0' && m[k+6] == 'x') {
+						for (k += 7; (m[k] >= '0' && m[k] <= '9') || (m[k] >= 'a' && m[k] <= 'f'); k++)
+							fr = fr * 16 + (m[k] <= '9' ? m[k] - '0' : m[k] - 'a' + 10);
+						break;
+					}
+				if (fr >> 48 == 0xffff) {
+					sp = (unsigned long *)(fr & ~7ul);
+					end = (fr + 0x1000) < (((fr >> 14) + 1) << 14) ? (fr + 0x1000) : (((fr >> 14) + 1) << 14);
+					logkv("xnu: scanning trapped stack from", fr);
+				}
+			}
+
+			logkv("xnu: image slide", xnu_slide_dbg);
+			for (; (unsigned long)sp < end && n < 240; sp++) {
+				unsigned long v = *sp;
+				if (v >= 0xffffff8000100000ul + xnu_slide_dbg && v < 0xffffff8000100000ul + xnu_slide_dbg + 0x5000000ul) { logkv("xnu: stk", v); n++; }
+			}
+		}
+#endif
 		{	/* the frame-pointer chain from here through XNU's frames (the hook runs on XNU's stack); return addresses
 			 * with their pointer-authentication bits replaced by the kernel's all-ones top */
 			unsigned long *fp = __builtin_frame_address(0);
@@ -1154,8 +1183,10 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		struct adt a;
 
 		adt_init(&a, base_va + off_dt, 0x10000);
-		adt_node(&a, 1, 2);				/* / */
+		adt_node(&a, 3, 4);				/* / */
 		adt_prop_str(&a, "name", "device-tree");
+		adt_prop_str(&a, "model", "MacBookPro16,1");	/* AppleMobileFileIntegrity and the platform kexts key off a Mac model */
+		adt_prop_str(&a, "compatible", "MacBookPro16,1");
 		static unsigned char x86_seed[256];
 
 		fki_random(x86_seed, sizeof(x86_seed));
@@ -1170,6 +1201,12 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		adt_prop_u64(&a, "FSBFrequency", 100000000ULL);
 		adt_prop_u64(&a, "TSCFrequency", tsc_hz);
 		adt_prop_u64(&a, "CPUFrequency", tsc_hz);
+		adt_node(&a, 2, 0);				/* /model: AppleMobileFileIntegrity panics without this node */
+		adt_prop_str(&a, "name", "model");
+		adt_prop_str(&a, "model", "MacBookPro16,1");
+		adt_node(&a, 2, 0);				/* /product: read by initUDIDEnforcement */
+		adt_prop_str(&a, "name", "product");
+		adt_prop_str(&a, "product-name", "MacBookPro16,1");
 		if (a.err) { logs("xnu: x86 device tree does not fit"); return 0; }
 		ba->deviceTreeP = (u32)(phys + off_dt);
 		ba->deviceTreeLength = (u32)adt_size(&a);
@@ -1365,13 +1402,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	 * XNU on x86 needs virtual = physical | 0xffffff8000000000 for its static kernel, so the image runs slid by wherever
 	 * its DRAM block is: apply the kernel's local relocations and slide the in-memory Mach-O header (what boot.efi does).
 	 */
-	if (img.filetype == MH_FILESET) { logs("xnu: x86 does not support a kernel collection"); return -22; }
 	{
 		int n = macho_rebase_locrel(&img, (void *)(img.vmlow + img.slide));
 		u64_t mh_unslid = 0;
 		int segs;
 
 		logkv("xnu: x86 image slide", img.slide);
+		xnu_slide_dbg = img.slide;
 		logkv("xnu: x86 relocations applied", (u64_t)(long long)n);
 		if (n < 0) return n;
 		{
@@ -1383,7 +1420,16 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			u64_t mh_vm = macho_text_mh(&img);
 			const struct mh64 *kh = (const struct mh64 *)img.file;
 
-			if (mh_vm && (kh->flags & 0x80000000U)) {
+			if (img.filetype == MH_FILESET) {
+				/* a full collection: its top-level header is at the image's __TEXT (file offset 0) */
+				u64_t found = mh_vm + img.slide - XNU_WINDOW_BASE;
+
+				logkv("xnu: x86 kernel collection header phys", found);
+				x86_kc_hdr_phys = found;
+				((struct boot_args_x86 *)ba)->Revision = 1;
+				((struct boot_args_x86 *)ba)->KC_hdrs_vaddr = found;
+				segs = 0;
+			} else if (mh_vm && (kh->flags & 0x80000000U)) {
 				u64_t found = 0;
 
 				for (u64_t o = 0x1000; o + sizeof(struct mh64) < 0x100000 && o + sizeof(struct mh64) < img.file_size; o += 0x1000) {

@@ -56,6 +56,7 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 			if (fe->fileoff + sizeof(struct mh64) > size) return -ENOEXEC;
 			img->kernel_mh = fe->vmaddr;
 			const struct mh64 *kh = (const void *)((const char *)file + fe->fileoff);
+			img->khdr = (const unsigned char *)kh;
 			const struct lc *kl = (const void *)(kh + 1);
 			for (u32_t i = 0; i < kh->ncmds; i++, kl = (const void *)((const char *)kl + kl->cmdsize))
 				if (kl->cmd == LC_SYMTAB) img->symtab = (const void *)kl;
@@ -167,7 +168,11 @@ int macho_rebase_locrel(struct xnu_image *img, void *dst_vmlow)
 	u64_t base = 0;
 	int have_base = 0, n = 0;
 
-	FOR_EACH_LC(img, l) {
+	const unsigned char *hdr = img->khdr ? img->khdr : img->file;
+	const struct mh64 *hmh = (const void *)hdr;
+
+	for (const struct lc *l = (const void *)(hdr + sizeof(struct mh64)), *_e = (const void *)(hdr + sizeof(struct mh64) + hmh->sizeofcmds);
+	     l < _e; l = (const void *)((const char *)l + l->cmdsize)) {
 		if (l->cmd == LC_DYSYMTAB) {
 			ds = (const void *)l;
 		} else if (l->cmd == LC_SEGMENT_64 && !have_base) {
