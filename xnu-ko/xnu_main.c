@@ -10,6 +10,12 @@
  */
 #include <linux/module.h>
 #include <linux/smp.h>
+#ifdef CONFIG_X86_64
+#include <asm/tsc.h>
+#include <asm/io.h>
+#include <asm/special_insns.h>
+#include <asm/pgtable_types.h>
+#endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
 #include "macho.h"
@@ -85,7 +91,10 @@ static inline unsigned this_slot(void)
 /* The C wrappers resolve this CPU's save area; world_x86.S does the actual switch. */
 long xnu_world_call(unsigned long fn, unsigned long arg)
 {
-	return xnu_world_switch_in(xnu_worlds[this_slot()], fn, arg);
+	struct xnu_world *w = xnu_worlds[this_slot()];
+
+	w->linux_gdt_rw = fki_gdt_rw_alias();
+	return xnu_world_switch_in(w, fn, arg);
 }
 
 long xnu_world_upcall(unsigned long stage, unsigned long a1, unsigned long a2)
@@ -203,6 +212,79 @@ static void logkv(const char *k, u64_t v)
 	*p = 0;
 	logs(buf);
 }
+
+#ifdef CONFIG_X86_64
+/* XNU's first CR3 (see build_x86_bootstrap_cr3): a PML4, a PDPT and up to four PDs (one per GiB below 4 GiB) */
+static struct fki_region x86_bs_pml4, x86_bs_pdpt, x86_bs_pd[4];
+static struct fki_region x86_hostmap;		/* XNU copies Linux's kernel-half PML4 slots from here (see linux64_hostmap) */
+
+/*
+ * x86 XNU's vstart runs on the firmware's identity map and touches physical addresses directly (bzero(physfree), its first
+ * page tables) until it installs its own CR3. Under Linux nothing maps them, so give XNU a bootstrap PML4: the identity
+ * map of its DRAM block (2 MiB pages, low half) plus Linux's kernel half (the module, the stack and the XNU window all
+ * stay reachable). XNU replaces it with its own tables, and the world switch saves/restores whichever CR3 it is using.
+ */
+static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
+{
+	unsigned long long *pml4, *pdpt, *lin;
+	unsigned long cr3 = __read_cr3() & PTE_PFN_MASK;
+	u64_t a, end = (phys + size + 0x1fffffULL) & ~0x1fffffULL, first = phys & ~0x1fffffULL;
+	int err, i;
+
+	if (end > 0x100000000ULL) { logs("xnu: x86 bootstrap map: DRAM is not below 4 GiB"); return -22; }
+	err = fki_contig_alloc(4096, &x86_bs_pml4);
+	if (err) return err;
+	err = fki_contig_alloc(4096, &x86_bs_pdpt);
+	if (err) return err;
+	pml4 = x86_bs_pml4.va; pdpt = x86_bs_pdpt.va;
+	lin = phys_to_virt(cr3);
+	for (i = 256; i < 512; i++) pml4[i] = lin[i];		/* Linux's kernel half, XNU window included */
+	pml4[0] = x86_bs_pdpt.pa | 3ULL;
+	for (a = first; a < end; a += 0x200000ULL) {
+		unsigned g = (unsigned)(a >> 30);
+		unsigned long long *pd;
+
+		if (!x86_bs_pd[g].va) {
+			err = fki_contig_alloc(4096, &x86_bs_pd[g]);
+			if (err) return err;
+			pdpt[g] = x86_bs_pd[g].pa | 3ULL;
+		}
+		pd = x86_bs_pd[g].va;
+		pd[(a >> 21) & 511] = a | (1ULL << 7) | 3ULL;		/* PS | RW | P */
+	}
+	/*
+	 * XNU will build and load its own PML4, which has neither this module nor Linux's direct map. Publish a copy of Linux's
+	 * PML4 and of the PDPT under PML4[511] (kernel text, module area) for XNU to graft in (linux64_hostmap).
+	 */
+	err = fki_contig_alloc(8192, &x86_hostmap);
+	if (err) return err;
+	x_memcpy(x86_hostmap.va, lin, 4096);
+	x_memcpy((char *)x86_hostmap.va + 4096, phys_to_virt(lin[511] & PTE_PFN_MASK), 4096);
+	/* slots XNU claims itself (510 kexts, 509 physmap, 493 double map) must not be in use by Linux's vmalloc/vmemmap */
+	for (i = 493; i <= 493; i++)
+		if (lin[i]) { logkv("xnu: Linux uses PML4 slot XNU needs for its double map", (u64_t)i); return -16; }
+	logkv("xnu: x86 host map page", (u64_t)(unsigned long)x86_hostmap.va);
+	{
+		void *hs = kzalloc(16384, GFP_KERNEL);
+
+		if (!hs) return -ENOMEM;
+		xnu_W.host_stack_top = ((u64_t)(unsigned long)hs + 16384) & ~15ULL;
+	}
+	xnu_W.xnu_cr3 = x86_bs_pml4.pa;				/* the world switch loads this for the first entry */
+	xnu_W.xnu_cr4 = __read_cr4();
+	logkv("xnu: x86 bootstrap CR3", x86_bs_pml4.pa);
+	return 0;
+}
+static void free_x86_bootstrap_cr3(void)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) if (x86_bs_pd[i].va) fki_contig_free(&x86_bs_pd[i]);
+	if (x86_bs_pdpt.va) fki_contig_free(&x86_bs_pdpt);
+	if (x86_hostmap.va) fki_contig_free(&x86_hostmap);
+	if (x86_bs_pml4.va) fki_contig_free(&x86_bs_pml4);
+}
+#endif
 
 /* ---- M1 ---- */
 typedef unsigned long (*strlen_fn)(const char *);
@@ -1062,8 +1144,41 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 	ba->MemoryMapSize = sizeof(*map);
 	ba->MemoryMapDescriptorSize = sizeof(*map);
 	ba->MemoryMapDescriptorVersion = 1;
-	ba->kaddr = (u32)(phys + image_off);
-	ba->ksize = (u32)image_size;
+	{
+		/*
+		 * Minimal Apple device tree: x86 XNU walks /efi/platform for the TSC/FSB frequencies (osfmk/i386/tsc.c) and /chosen
+		 * for its boot data. Written with the same ADT helpers as the arm64 path.
+		 */
+		u64_t off_dt = off_map + 4096;
+		u64_t tsc_hz = (u64_t)tsc_khz * 1000ULL;
+		struct adt a;
+
+		adt_init(&a, base_va + off_dt, 0x10000);
+		adt_node(&a, 1, 2);				/* / */
+		adt_prop_str(&a, "name", "device-tree");
+		static unsigned char x86_seed[256];
+
+		fki_random(x86_seed, sizeof(x86_seed));
+		adt_node(&a, 2, 0);				/* /chosen */
+		adt_prop_str(&a, "name", "chosen");
+		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
+		adt_node(&a, 2, 1);				/* /efi */
+		adt_prop_str(&a, "name", "efi");
+		adt_prop_str(&a, "firmware-abi", "EFI64");
+		adt_node(&a, 4, 0);				/* /efi/platform */
+		adt_prop_str(&a, "name", "platform");
+		adt_prop_u64(&a, "FSBFrequency", 100000000ULL);
+		adt_prop_u64(&a, "TSCFrequency", tsc_hz);
+		adt_prop_u64(&a, "CPUFrequency", tsc_hz);
+		if (a.err) { logs("xnu: x86 device tree does not fit"); return 0; }
+		ba->deviceTreeP = (u32)(phys + off_dt);
+		ba->deviceTreeLength = (u32)adt_size(&a);
+		logkv("xnu: x86 device tree phys", phys + off_dt);
+		logkv("xnu: x86 device tree bytes", (u64_t)adt_size(&a));
+		/* kaddr+ksize is where XNU starts handing out free memory: it must cover the boot args, map and tree too */
+		ba->kaddr = (u32)(phys + image_off);
+		ba->ksize = (u32)(((off_dt + adt_size(&a) + 0xfff) & ~0xfffULL) - image_off);
+	}
 	ba->PhysicalMemorySize = size;
 	ba->bootMemStart = phys;
 	ba->bootMemSize = size;
@@ -1238,12 +1353,27 @@ static int fb_fn(void *arg)
 	return 0;
 }
 
+#define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
 #ifdef CONFIG_X86_64
-	/* Loaded at its link address: no slide, no ARM threaded fixups, no kernel collection. */
+	/*
+	 * XNU on x86 needs virtual = physical | 0xffffff8000000000 for its static kernel, so the image runs slid by wherever
+	 * its DRAM block is: apply the kernel's local relocations and slide the in-memory Mach-O header (what boot.efi does).
+	 */
 	if (img.filetype == MH_FILESET) { logs("xnu: x86 does not support a kernel collection"); return -22; }
-	if (img.slide) { logs("xnu: x86 hosted image must not slide"); return -22; }
+	{
+		int n = macho_rebase_locrel(&img, (void *)(img.vmlow + img.slide));
+		u64_t mh_unslid = 0;
+		int segs;
+
+		logkv("xnu: x86 image slide", img.slide);
+		logkv("xnu: x86 relocations applied", (u64_t)(long long)n);
+		if (n < 0) return n;
+		segs = macho_slide_header(&img, &mh_unslid);
+		logkv("xnu: load commands slid (segments)", (u64_t)(long long)segs);
+	}
 #else
 	if (img.filetype == MH_FILESET) {
 		/* kernel collection at its link address: XNU applies the chained fixups itself; nothing slides */
@@ -1271,6 +1401,14 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	if (!a_init || !a_hook || !a_slide) { logs("xnu: kernel entry or linux64_hook missing (kernel without the LINUX64 patch?)"); return -2; }
 	*(u64_t *)a_hook = (u64_t)xnu_world_upcall;
 	*(u64_t *)a_slide = img.slide;
+#ifdef CONFIG_X86_64
+	{
+		u64_t a_hostmap = macho_sym(&img, "_linux64_hostmap");
+
+		if (!a_hostmap) { logs("xnu: kernel without linux64_hostmap (rebuild with the host-map patch)"); return -2; }
+		*(u64_t *)a_hostmap = (u64_t)(unsigned long)x86_hostmap.va;
+	}
+#endif
 
 	diag_va[0] = a_init; diag_va[1] = img.vmlow; diag_va[2] = (u64_t)ba;
 #ifdef CONFIG_X86_64
@@ -1334,7 +1472,12 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	logs("xnu: entering kernel");
 	in_xnu = 1;
-	long r = xnu_world_call(a_init, (unsigned long)ba);	/* virtual address of boot_args for both arches */
+#ifdef CONFIG_X86_64
+	/* x86 vstart takes boot_args' PHYSICAL address (the firmware's identity map): the window is base + physical */
+	long r = xnu_world_call(a_init, (unsigned long)ba - XNU_WINDOW_BASE);
+#else
+	long r = xnu_world_call(a_init, (unsigned long)ba);	/* virtual address of boot_args */
+#endif
 	in_xnu = 0;
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
 	for (int c = 1; c < cpus; c++) {
@@ -1371,7 +1514,6 @@ static int run_m2a(void)
  * M2b: XNU at its own link address in the top foreign window, on physically contiguous memory with real
  * physical addresses, so that the page tables XNU builds can be walked by the hardware.
  */
-#define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
 
 static int run_m2b(void)
 {
@@ -1412,13 +1554,21 @@ static int run_m2b(void)
 	if (err) return err;
 	{
 		unsigned long long *pd = x86_pdpage.va;
-		for (unsigned i = 0; i < 512; i++)
-			pd[i] = ((img.region.pa + ((u64_t)i << 21)) | (1ULL << 7) | 3ULL);
+		unsigned first = (unsigned)(img.region.pa >> 21), npg = (unsigned)(img.region.size >> 21);
+
+		if (img.region.pa + img.region.size > (1ULL << 30)) { logs("xnu: x86 DRAM must lie below 1 GiB (one PD)"); return -22; }
+		/* virtual = base + physical: XNU's static kernel region is ml_static_ptovirt(phys) = phys | 0xffffff8000000000 */
+		for (unsigned i = 0; i < npg; i++)
+			pd[first + i] = ((img.region.pa + ((u64_t)i << 21)) | (1ULL << 7) | 3ULL);
 	}
 	fki_window_set(&x86_pdpt[x86_pdpt_slot], x86_pdpage.pa | 3ULL);
 	logs("xnu: x86 bootstrap window mapped");
+	err = build_x86_bootstrap_cr3(img.region.pa, img.region.size);
+	if (err) return err;
 
-	unsigned char *base = (unsigned char *)XNU_WINDOW_BASE;
+	/* the DRAM block as XNU sees it: virtual base + physical, and the image slid by the block's physical address */
+	unsigned char *base = (unsigned char *)(XNU_WINDOW_BASE + img.region.pa);
+	img.slide = img.region.pa + image_off - (img.vmlow - XNU_WINDOW_BASE);
 	err = macho_copy(&img, base + image_off);
 	if (err) return err;
 	struct boot_args_x86 *ba = build_boot_x86(base, img.region.pa, img.region.size, image_off, image_size);
@@ -1483,6 +1633,9 @@ static int __init xnu_init(void)
 
 	if (fki_version() != 0)
 		return -22;
+#ifdef CONFIG_X86_64
+	logkv("xnu: module .text base", (u64_t)(unsigned long)THIS_MODULE->mem[MOD_TEXT].base);	/* maps a fault RIP to a symbol */
+#endif
 	if (ramdisk) {
 		err = fki_blob_get(ramdisk, &rd_data, &rd_size, &rd_blob);
 		if (err) { logkv("xnu: cannot read the RAM disk, err", (u64_t)err); return err; }
@@ -1557,6 +1710,7 @@ static void __exit xnu_exit(void)
 		fki_window_set(&x86_pdpt[x86_pdpt_slot], 0);
 	}
 	if (x86_pdpage.va) fki_contig_free(&x86_pdpage);
+	free_x86_bootstrap_cr3();
 	if (img.region.va) fki_contig_free(&img.region);
 #else
 	if (mode == 3) {

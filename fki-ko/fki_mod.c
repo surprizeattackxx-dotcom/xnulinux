@@ -36,6 +36,12 @@
 #endif
 #include <asm/tlbflush.h>
 #include <linux/kprobes.h>
+#include <linux/objtool.h>
+#ifdef CONFIG_X86_64
+#include <asm/desc.h>
+#include <asm/pgtable.h>
+#include <asm/set_memory.h>
+#endif
 #include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/smp.h>
@@ -75,6 +81,9 @@ typedef int (*set_memory_fn)(unsigned long addr, int numpages);
 typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
 typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
 static alloc_contig_fn p_alloc_contig;
+#ifdef CONFIG_X86_64
+static int (*p_alloc_contig_range)(unsigned long start, unsigned long end, unsigned int acr_flags, gfp_t gfp);
+#endif
 static free_contig_fn p_free_contig;
 struct cma;
 static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
@@ -87,6 +96,38 @@ static void (*p_flush_tlb_all)(void);	/* x86 does not export flush_tlb_all to mo
 static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
+
+#ifdef CONFIG_X86_64
+/*
+ * kallsyms_lookup_name is not exported and nothing in the kernel takes its address, so with IBT
+ * (CONFIG_X86_KERNEL_IBT) its ENDBR64 is sealed to a NOP and any indirect call to it, at +0 or at the kprobe address
+ * +4, raises #CP (kernel BUG in arch/x86/kernel/cet.c). IBT does not track RET, so push the target and return into it.
+ */
+unsigned long fki_ibt_call1(void *fn, const char *arg);
+asm(".pushsection .text\n"
+    ".type fki_ibt_call1, @function\n"
+    "fki_ibt_call1:\n"
+    "\tendbr64\n"
+    "\tsub $8, %rsp\n"
+    "\tmov %rdi, %rax\n"
+    "\tmov %rsi, %rdi\n"
+    "\tlea 1f(%rip), %r11\n"
+    "\tpush %r11\n"
+    "\tpush %rax\n"
+    "\tret\n"
+    "1:\n"
+    "\tadd $8, %rsp\n"
+    "\tret\n"
+    ".size fki_ibt_call1, .-fki_ibt_call1\n"
+    ".popsection\n");
+STACK_FRAME_NON_STANDARD(fki_ibt_call1);
+#define FKI_LOOKUP(fn, name) fki_ibt_call1((void *)(fn), (name))
+/* unexported functions (flush_tlb_all, efi_mem_type): sealed ENDBR, same rule */
+#define FKI_CALL1(fn, arg) ((long)fki_ibt_call1((void *)(fn), (const char *)(unsigned long)(arg)))
+#else
+#define FKI_LOOKUP(fn, name) ((fn)(name))
+#define FKI_CALL1(fn, arg) ((long)(fn)(arg))
+#endif
 
 static int fki_resolve(void)
 {
@@ -101,22 +142,25 @@ static int fki_resolve(void)
 		lookup = (void *)kp.addr;
 		unregister_kprobe(&kp);
 	}
-	p_set_memory_x = (set_memory_fn)lookup("set_memory_x");
-	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
+	p_set_memory_x = (set_memory_fn)FKI_LOOKUP(lookup, "set_memory_x");
+	p_alloc_contig = (alloc_contig_fn)FKI_LOOKUP(lookup, "alloc_contig_pages_noprof");
 	if (!p_alloc_contig)
-		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
-	p_free_contig = (free_contig_fn)lookup("free_contig_range");
-	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
-	p_cma_alloc = (void *)lookup("cma_alloc");
-	p_cma_release = (void *)lookup("cma_release");
-	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
-#ifndef CONFIG_ARM64
-	p_flush_tlb_all = (void (*)(void))lookup("flush_tlb_all");
+		p_alloc_contig = (alloc_contig_fn)FKI_LOOKUP(lookup, "alloc_contig_pages");
+	p_free_contig = (free_contig_fn)FKI_LOOKUP(lookup, "free_contig_range");
+#ifdef CONFIG_X86_64
+	p_alloc_contig_range = (void *)FKI_LOOKUP(lookup, "alloc_contig_range_noprof");
 #endif
-	p_stext = lookup("_stext");
-	p_end = lookup("_end");
-	p_kimage_voffset = (u64 *)lookup("kimage_voffset");
-	p_efi_mem_type = (void *)lookup("efi_mem_type");
+	p_cma_area = (struct cma **)FKI_LOOKUP(lookup, "dma_contiguous_default_area");
+	p_cma_alloc = (void *)FKI_LOOKUP(lookup, "cma_alloc");
+	p_cma_release = (void *)FKI_LOOKUP(lookup, "cma_release");
+	p_set_memory_nx = (set_memory_fn)FKI_LOOKUP(lookup, "set_memory_nx");
+#ifndef CONFIG_ARM64
+	p_flush_tlb_all = (void (*)(void))FKI_LOOKUP(lookup, "flush_tlb_all");
+#endif
+	p_stext = FKI_LOOKUP(lookup, "_stext");
+	p_end = FKI_LOOKUP(lookup, "_end");
+	p_kimage_voffset = (u64 *)FKI_LOOKUP(lookup, "kimage_voffset");
+	p_efi_mem_type = (void *)FKI_LOOKUP(lookup, "efi_mem_type");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
 
@@ -242,6 +286,22 @@ FKI_NO_BTI unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fk
 	return flags;
 }
 EXPORT_SYMBOL(fki_enter);
+
+#ifdef CONFIG_X86_64
+/*
+ * Linux maps the per-CPU GDT read-only in the cpu_entry_area, and CR0.WP cannot be cleared while CR4.CET is set, so the
+ * hosted-XNU world switch (which must clear the busy bit of Linux's TSS descriptor before LTR) writes through the GDT's
+ * read-write direct-map alias, resolved here because slow_virt_to_phys is GPL-only. Call on the CPU that will switch.
+ */
+unsigned long fki_gdt_rw_alias(void)
+{
+	struct desc_ptr d;
+
+	native_store_gdt(&d);
+	return (unsigned long)phys_to_virt(slow_virt_to_phys((void *)d.address));
+}
+EXPORT_SYMBOL(fki_gdt_rw_alias);
+#endif
 
 FKI_NO_BTI void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
 {
@@ -561,6 +621,10 @@ EXPORT_SYMBOL(fki_phys_peek);
  *  - a CMA or alloc_contig_pages allocation at the time of the call.
  */
 static unsigned long carve_base, carve_mb, reserve_mb;
+#ifdef CONFIG_X86_64
+static unsigned long contig_lo_mb = 16;	/* x86: lowest physical address (MiB) the scan for the hosted DRAM block starts at; a test harness pins it */
+module_param(contig_lo_mb, ulong, 0444);
+#endif
 module_param(carve_base, ulong, 0444);
 module_param(carve_mb, ulong, 0444);
 module_param(reserve_mb, ulong, 0444);
@@ -592,11 +656,11 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	}
 	/* RAM in the firmware's map, every 2 MiB of it: a carve-out past the end of the VM's memory (carve_base from a
 	 * bigger VM) would map addresses with nothing behind them */
-	if (p_efi_mem_type && p_efi_mem_type(base) >= 0) {	/* < 0: no EFI memory map (not an EFI boot) */
+	if (p_efi_mem_type && (int)FKI_CALL1(p_efi_mem_type, base) >= 0) {	/* < 0: no EFI memory map (not an EFI boot) */
 		unsigned long a;
 
 		for (a = base; a < end; a += SZ_2M) {
-			int t = p_efi_mem_type(a);
+			int t = (int)FKI_CALL1(p_efi_mem_type, a);
 
 			/* free RAM once Linux runs: loader and boot-services code and data, conventional memory */
 			if (t != EFI_LOADER_CODE && t != EFI_LOADER_DATA && t != EFI_BOOT_SERVICES_CODE &&
@@ -693,10 +757,32 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 #ifdef CONFIG_X86_64
 	/*
 	 * Apple's x86 boot protocol (boot_args::kaddr/MemoryMap) takes 32-bit physical addresses, so a hosted x86 XNU's DRAM
-	 * must sit below 4 GiB. Asking for ZONE_DMA32 lets this runtime allocation land there with no memmap= or any other
-	 * boot parameter: page cache and other movable pages in the zone are migrated out of the way.
+	 * must sit below 4 GiB, with no memmap= or any other boot parameter. alloc_contig_pages only tries blocks aligned to
+	 * their own size, which fails on machines whose RAM below 4 GiB is small and fragmented (this host: one 857 MiB
+	 * chunk at 1 MiB, the rest above 4 GiB). Claim an exact 2 MiB-aligned range instead: scan the space between 16 MiB
+	 * and 1 GiB in 16 MiB steps and let alloc_contig_range migrate movable pages (page cache) out of the way.
 	 */
-	pg = p_alloc_contig(n, GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN, numa_node_id(), NULL);
+	if (size < SZ_64M) {
+		/* small blocks (page-table pages): any contiguous pages, below 4 GiB for good measure */
+		pg = p_alloc_contig(n, GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN, numa_node_id(), NULL);
+	} else {
+		unsigned long nr = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
+		unsigned long pfn, lo = PHYS_PFN(max_t(unsigned long, contig_lo_mb << 20, SZ_16M)), hi = PHYS_PFN(SZ_1G);	/* below 1 GiB: the XNU window is one page directory */
+
+		pg = NULL;
+		if (!p_alloc_contig_range)
+			return -ENOENT;
+		for (pfn = lo; pfn + nr <= hi; pfn += PHYS_PFN(SZ_16M)) {
+			if (!pfn_valid(pfn) || !pfn_valid(pfn + nr - 1))
+				continue;
+			if (!p_alloc_contig_range(pfn, pfn + nr, 0 /* ACR_FLAGS_NONE */, GFP_KERNEL | __GFP_NOWARN)) {
+				pg = pfn_to_page(pfn);
+				break;
+			}
+			cond_resched();
+		}
+		n = nr;
+	}
 #else
 	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
 #endif
@@ -766,7 +852,7 @@ void fki_window_set(unsigned long long *slot, fki_u64 desc)
 	isb();
 #else
 	if (p_flush_tlb_all)
-		p_flush_tlb_all();
+		FKI_CALL1(p_flush_tlb_all, 0);
 	else
 		pr_warn_once("fki: flush_tlb_all unavailable; TLB may hold stale window entries\n");
 #endif

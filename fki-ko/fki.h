@@ -49,6 +49,9 @@ void fki_blob_put(void *handle);
  * the foreign kernel's to use (the current task's state saved first). */
 unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved);
 void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved);
+#ifdef CONFIG_X86_64
+unsigned long fki_gdt_rw_alias(void);	/* read-write alias of this CPU's GDT (Linux maps it read-only) */
+#endif
 /* Swap PAC keys only (caller already in a foreign context): save current into *save, load *load. */
 void fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save);
 fki_u64 fki_counter_frequency(void);

@@ -155,6 +155,58 @@ u64_t macho_sym(struct xnu_image *img, const char *name)
 	return 0;
 }
 
+/*
+ * x86_64 kernels (MH_EXECUTE, ld -static -pie) carry classic local relocations instead of chained fixups. Each is an
+ * absolute pointer (r_length 3, 8 bytes) or a 32-bit absolute in __HIB (r_length 2) whose r_address is relative to the
+ * first writable segment's vmaddr. Slide them all by img->slide in the copy at dst_vmlow (where vmlow now lives).
+ * Returns the number applied or a negative errno.
+ */
+int macho_rebase_locrel(struct xnu_image *img, void *dst_vmlow)
+{
+	const struct dysymtab_lc *ds = 0;
+	u64_t base = 0;
+	int have_base = 0, n = 0;
+
+	FOR_EACH_LC(img, l) {
+		if (l->cmd == LC_DYSYMTAB) {
+			ds = (const void *)l;
+		} else if (l->cmd == LC_SEGMENT_64 && !have_base) {
+			const struct seg64 *sg = (const void *)l;
+
+			if (sg->vmsize && (sg->initprot & 2)) {
+				base = sg->vmaddr;
+				have_base = 1;
+			}
+		}
+	}
+	if (!ds || !have_base || !ds->nlocrel)
+		return -ENOEXEC;
+	if ((u64_t)ds->locreloff + (u64_t)ds->nlocrel * sizeof(struct reloc_info) > img->file_size)
+		return -ENOEXEC;
+	{
+		const struct reloc_info *r = (const void *)(img->file + ds->locreloff);
+		u64_t span = img->vmhigh - img->vmlow;
+
+		for (u32_t i = 0; i < ds->nlocrel; i++, r++) {
+			u32_t info = r->r_info;
+			u32_t len = (info >> 25) & 3, ext = (info >> 27) & 1, type = (info >> 28) & 15, pc = (info >> 24) & 1;
+			u64_t va = base + (u64_t)(long long)r->r_address;
+			u64_t off = va - img->vmlow;
+
+			if (ext || type || pc || (len != 2 && len != 3))
+				return -ENOEXEC;
+			if (va < img->vmlow || off + (1ULL << len) > span)
+				return -ENOEXEC;
+			if (len == 3)
+				*(u64_t *)((char *)dst_vmlow + off) += img->slide;
+			else
+				*(u32_t *)((char *)dst_vmlow + off) += (u32_t)img->slide;
+			n++;
+		}
+	}
+	return n;
+}
+
 /* As iBoot does for a static kernelcache: slide the load commands of the in-memory Mach-O header. */
 int macho_slide_header(struct xnu_image *img, u64_t *mh_unslid)
 {

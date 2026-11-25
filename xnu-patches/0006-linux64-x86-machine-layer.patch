@@ -1,5 +1,52 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..de3b5e7 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2341,6 +2341,26 @@ IOPlatformDevice::getResources( void )
+ * the kernel with a suitable message.
+ *********************************************************************/
+ 
++/* LINUX64-X86 */
++class IOLinux64Platform : public IOPlatformExpert {
++	OSDeclareDefaultStructors(IOLinux64Platform);
++
++public:
++	bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);
++
++bool
++IOLinux64Platform::start(IOService * provider)
++{
++	if (!IOPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	return true;
++}
++
+ class IOPanicPlatform : IOPlatformExpert {
+ 	OSDeclareDefaultStructors(IOPanicPlatform);
+ 
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 559a9db..9d208f8 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -35,6 +35,11 @@
+ const char * gIOKernelConfigTables =
+     "("
+     "   {"
++    "     'IOClass'         = IOLinux64Platform;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 0:32;"
 diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
-index d46815b..b0c274e 100644
+index d46815b..b28a5f9 100644
 --- a/libkern/crypto/corecrypto_rand.c
 +++ b/libkern/crypto/corecrypto_rand.c
 @@ -27,6 +27,8 @@
@@ -35,6 +82,47 @@ index d46815b..b0c274e 100644
  	g_crypto_funcs->random_generate_fn(ctx, random, random_size);
  }
  
+@@ -67,12 +79,30 @@ crypto_random_uniform(
+ 	uint64_t bound,
+ 	uint64_t *random)
+ {
++/* LINUX64-X86 */
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		uint64_t v, limit;
++		if (bound <= 1) {
++			*random = 0;
++			return;
++		}
++		limit = (0 - bound) % bound;	/* reject the biased low range */
++		do {
++			linux64_random(&v, sizeof(v));
++		} while (v < limit);
++		*random = v % bound;
++		return;
++	}
+ 	g_crypto_funcs->random_uniform_fn(ctx, bound, random);
+ }
+ 
+ size_t
+ crypto_random_kmem_ctx_size(void)
+ {
++/* LINUX64-X86 */
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return 64;
++	}
+ 	return g_crypto_funcs->random_kmem_ctx_size_fn();
+ }
+ 
+@@ -80,5 +110,9 @@ void
+ crypto_random_kmem_init(
+ 	crypto_random_ctx_t ctx)
+ {
++/* LINUX64-X86 */
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	g_crypto_funcs->random_kmem_init_fn(ctx);
+ }
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 7784e72..9cbd8e3 100644
 --- a/osfmk/console/serial_console.c
@@ -116,8 +204,57 @@ index b1ca47a..01d64b5 100644
  		if (chr < 0) { /* The serial buffer is empty */
  			break;
  		}
+diff --git a/osfmk/i386/acpi.c b/osfmk/i386/acpi.c
+index 8197579..dfd44c3 100644
+--- a/osfmk/i386/acpi.c
++++ b/osfmk/i386/acpi.c
+@@ -27,6 +27,8 @@
+  */
+ 
+ #include <i386/pmap.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
+ #include <i386/proc_reg.h>
+ #include <i386/mp_desc.h>
+ #include <i386/misc_protos.h>
+@@ -716,6 +718,11 @@ acpi_count_enabled_logical_processors(void)
+ 	uint32_t enabled_cpu_count = 0;
+ 	uint64_t rsdp_physaddr;
+ 
++/* LINUX64-X86 */
++	if (linux64_hook) {
++		return 1;	/* one CPU until the host exposes more */
++	}
++
+ 	rsdp_physaddr = efi_get_rsdp_physaddr();
+ 	if (__improbable(rsdp_physaddr == 0)) {
+ 		DBG("acpi_count_enabled_logical_processors: Could not get RSDP physaddr from EFI.\n");
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 7460cfa..25aaf11 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -34,6 +34,8 @@
+ #include <i386/cpu_threads.h>
+ #include <i386/cpuid.h>
+ #include <i386/machine_routines.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
+ 
+ int force_tecs_at_idle;
+ int tecs_mode_supported;
+@@ -937,6 +939,10 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 		break;
+ 	}
+ 
++/* LINUX64-X86 */
++	if (cpufamily == CPUFAMILY_UNKNOWN && linux64_hook && info_p->cpuid_family == 6) {
++		cpufamily = CPUFAMILY_INTEL_COMETLAKE;
++	}
+ 	info_p->cpuid_cpufamily = cpufamily;
+ 	DBG("cpuid_set_cpufamily(%p) returning 0x%x\n", info_p, cpufamily);
+ 	return cpufamily;
 diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
-index d66e3f8..9965b6c 100644
+index d66e3f8..e11d05d 100644
 --- a/osfmk/i386/i386_init.c
 +++ b/osfmk/i386/i386_init.c
 @@ -124,6 +124,8 @@ extern void xcpm_bootstrap(void);
@@ -129,7 +266,7 @@ index d66e3f8..9965b6c 100644
  
  
  int                     debug_task;
-@@ -134,6 +136,14 @@ bool                    serial_console_enabled = false;
+@@ -134,6 +136,24 @@ bool                    serial_console_enabled = false;
  
  static boot_args        *kernelBootArgs;
  
@@ -141,10 +278,40 @@ index d66e3f8..9965b6c 100644
 +unsigned int            linux64_ipi_pending[LINUX64_CPU_SLOTS];
 +unsigned long           linux64_dbg[LINUX64_NCOUNTERS];
 +
++/* LINUX64-X86 */
++/* The hosted machine layer's state; xnu.ko writes linux64_hook/slide before entering vstart. */
++uintptr_t               linux64_hook;
++uintptr_t               linux64_slide;
++/* LINUX64-X86 */
++uintptr_t               linux64_hostmap;	/* VA of 2 pages: Linux's PML4, then Linux's PDPT under PML4[511] */
++unsigned int            linux64_vint[LINUX64_CPU_SLOTS];
++unsigned int            linux64_ipi_pending[LINUX64_CPU_SLOTS];
++unsigned long           linux64_dbg[LINUX64_NCOUNTERS];
++
  extern int              disableConsoleOutput;
  extern const char       version[];
  extern const char       version_variant[];
-@@ -688,6 +698,24 @@ i386_slide_and_rebase_image(uintptr_t kstart_addr)
+@@ -424,6 +444,19 @@ Idle_PTs_init(void)
+ 	doublemap_init((rand64 >> 8) & 0xFF);
+ 	idt64_remap();
+ 
++/* LINUX64-X86 */
++	if (linux64_hostmap) {
++		pml4_entry_t const *hp = (pml4_entry_t const *)linux64_hostmap;
++		pdpt_entry_t const *hd = (pdpt_entry_t const *)(linux64_hostmap + PAGE_SIZE);
++		for (int i = 256; i < KERNEL_PML4_INDEX; i++) {
++			if (hp[i] && !IdlePML4[i]) {
++				IdlePML4[i] = hp[i];
++			}
++		}
++		IdlePDPT[510] = hd[510];	/* Linux kernel text */
++		IdlePDPT[511] = hd[511];	/* Linux module area */
++	}
++
+ 	postcode(VSTART_SET_CR3);
+ 
+ 	/*
+@@ -688,6 +721,24 @@ i386_slide_and_rebase_image(uintptr_t kstart_addr)
   * Non-bootstrap processors are called with argument boot_args_start NULL.
   * These processors switch immediately to the existing kernel page tables.
   */
@@ -169,7 +336,7 @@ index d66e3f8..9965b6c 100644
  __attribute__((noreturn))
  void
  vstart(vm_offset_t boot_args_start)
-@@ -786,6 +814,9 @@ vstart(vm_offset_t boot_args_start)
+@@ -786,6 +837,9 @@ vstart(vm_offset_t boot_args_start)
  
  		cpu_data_alloc(TRUE);
  
@@ -206,7 +373,7 @@ index ad7eecb..a4bdef5 100644
  		if (vm_kernel_slide != ((vm_offset_t)args->kslide)) {
  			panic("Kernel base inconsistent with slide - rebased?");
 diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
-index d7e433d..6249d61 100644
+index d7e433d..8c16c22 100644
 --- a/osfmk/i386/machine_routines.c
 +++ b/osfmk/i386/machine_routines.c
 @@ -27,6 +27,8 @@
@@ -229,7 +396,7 @@ index d7e433d..6249d61 100644
  	__asm__ volatile ("pushf; pop	%0":  "=r" (flags));
  	return (flags & EFL_IF) != 0;
  }
-@@ -379,6 +385,16 @@ ml_set_interrupts_enabled(boolean_t enable)
+@@ -379,6 +385,20 @@ ml_set_interrupts_enabled(boolean_t enable)
  	unsigned long flags;
  	boolean_t istate;
  
@@ -238,15 +405,19 @@ index d7e433d..6249d61 100644
 +		/* Hardware IF stays clear: Linux takes interrupts only during an upcall. */
 +		istate = (LINUX64_VINT != 0);
 +		LINUX64_VINT = (enable != FALSE);
-+		if (enable && get_preemption_level() == 0 && (*ast_pending() & AST_URGENT))
++		if (enable && get_preemption_level() == 0 && (*ast_pending() & AST_URGENT)) {
++			/* real hardware enters ast_taken_kernel() through an interrupt gate, i.e. with interrupts off */
++			LINUX64_VINT = 0;
 +			ast_taken_kernel();
++			LINUX64_VINT = 1;
++		}
 +		return istate;
 +	}
 +
  	__asm__ volatile ("pushf; pop	%0"  :  "=r" (flags));
  
  	assert(get_interrupt_level() ? (enable == FALSE) : TRUE);
-@@ -404,6 +420,10 @@ ml_set_interrupts_enabled(boolean_t enable)
+@@ -404,6 +424,10 @@ ml_set_interrupts_enabled(boolean_t enable)
  boolean_t
  ml_early_set_interrupts_enabled(boolean_t enable)
  {
@@ -372,6 +543,42 @@ index f0f332c..6a7643a 100644
  /*
   * Trap from kernel mode.  Only page-fault errors are recoverable,
   * and then only in special circumstances.  All other errors are
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+index 3addcb6..c8a5860 100644
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -52,6 +52,8 @@
+ #include <architecture/i386/pio.h>
+ #include <i386/machine_cpu.h>
+ #include <i386/cpuid.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
+ #include <i386/mp.h>
+ #include <i386/machine_routines.h>
+ #include <i386/proc_reg.h>
+@@ -140,6 +142,22 @@ tsc_init(void)
+ {
+ 	boolean_t       N_by_2_bus_ratio = FALSE;
+ 
++/* LINUX64-X86 */
++	if (linux64_hook) {
++		uint64_t tf = EFI_get_frequency("TSCFrequency"), bf = EFI_get_frequency("FSBFrequency");
++		if (tf && bf) {
++			busFreq = bf;
++			busFCvtt2n = ((1 * Giga) << 32) / busFreq;
++			busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;
++			tscFreq = tf;
++			tscFCvtt2n = ((1 * Giga) << 32) / tscFreq;
++			tscFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;
++			tscGranularity = tscFreq / busFreq;
++			bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
++			return;
++		}
++	}
++
+ 	if (cpuid_vmm_present()) {
+ 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",
+ 		    cpuid_vmm_family_string(),
 diff --git a/osfmk/kern/assert.h b/osfmk/kern/assert.h
 index 4224c9d..398c3f6 100644
 --- a/osfmk/kern/assert.h
@@ -456,6 +663,62 @@ index 48f9405..77433b0 100644
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
  	read_lbr();
  #endif
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 74b028f..88bcfb2 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -73,6 +73,8 @@
+ #include <kern/counter.h>
+ #include <kern/zalloc_internal.h>
+ #include <kern/kalloc.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
+ #include <kern/ledger.h>
+ #include <kern/backtrace.h>
+ #include <vm/vm_kern_internal.h>
+@@ -1037,7 +1039,7 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 		panic("kalloc_type_view_parse: wasn't able to determine kc format");
+ 	}
+ 
+-	if (kc_format == KCFormatStatic) {
++	if (kc_format == KCFormatStatic || (linux64_hook && kc_format == KCFormatDynamic)) {
+ 		/*
+ 		 * If kc is static or KCGEN, __kalloc_type sections from kexts and
+ 		 * xnu are coalesced.
+@@ -1340,6 +1342,11 @@ kalloc_type_create_iterators_fixed(
+ 	/*
+ 	 * Final update
+ 	 */
++/* LINUX64-X86 */
++	if (count == 0) {
++		*kt_skip_list = 0;
++		return ++kt_skip_list;
++	}
+ 	assert(c_idx == p_idx);
+ 	assert(kt_freq_list[c_idx] == 0);
+ 	kt_freq_list[c_idx] = unique_sig;
+@@ -1787,6 +1794,10 @@ kalloc_type_create_zones_fixed(
+ 	__assert_only uint64_t kt_shuffle_count = ((vm_address_t) kt_shuffle_buf -
+ 	    (vm_address_t) kt_buffer) / sizeof(uint16_t);
+ #endif
++/* LINUX64-X86 */
++	if (kt_count == 0) {
++		return;	/* no type zones to create (see create_iterators_fixed) */
++	}
+ 	/*
+ 	 * Apply policy to determine how many zones to create for each size
+ 	 * class.
+@@ -1989,6 +2000,10 @@ kalloc_type_view_init_var(void)
+ 	 */
+ 	kt_count = kalloc_type_view_parse(KTV_VAR);
+ 	assert(kt_count < UINT32_MAX);
++/* LINUX64-X86 */
++	if (kt_count == 0) {
++		return;
++	}
+ 
+ #if MACH_ASSERT
+ 	vm_size_t sig_slist_size = (size_t) kt_count * sizeof(uint32_t);
 diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
 index 2fc6931..4d11577 100644
 --- a/osfmk/kern/printf.c
@@ -540,6 +803,21 @@ index 1827a78..74ee7f5 100644
  	pmap_pcid_initialize_kernel(kernel_pmap);
  
  	current_cpu_datap()->cpu_kernel_cr3 = cpu_shadowp(cpu_number())->cpu_kernel_cr3 = (addr64_t) kernel_pmap->pm_cr3;
+diff --git a/pexpert/i386/pe_bootargs.c b/pexpert/i386/pe_bootargs.c
+index 7282cf5..c128b42 100644
+--- a/pexpert/i386/pe_bootargs.c
++++ b/pexpert/i386/pe_bootargs.c
+@@ -32,5 +32,10 @@ char *
+ PE_boot_args(
+ 	void)
+ {
++/* LINUX64-X86 */
++	static char linux64_no_boot_args[1];
++	if (PE_state.bootArgs == NULL) {
++		return linux64_no_boot_args;
++	}
+ 	return ((boot_args *)PE_state.bootArgs)->CommandLine;
+ }
 diff --git a/pexpert/i386/pe_kprintf.c b/pexpert/i386/pe_kprintf.c
 index 199df04..952fcea 100644
 --- a/pexpert/i386/pe_kprintf.c
@@ -553,3 +831,28 @@ index 199df04..952fcea 100644
  #include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
  #include <kern/debug.h>
+diff --git a/pexpert/i386/pe_serial.c b/pexpert/i386/pe_serial.c
+index 5e62f29..8269427 100644
+--- a/pexpert/i386/pe_serial.c
++++ b/pexpert/i386/pe_serial.c
+@@ -32,6 +32,8 @@
+  */
+ 
+ #include <machine/machine_routines.h>
++/* LINUX64-X86 */
++#include <linux64/linux64.h>
+ #include <pexpert/protos.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -594,6 +596,11 @@ serial_init( void )
+ {
+ 	unsigned new_uart_baud_rate = 0;
+ 
++/* LINUX64-X86 */
++	if (linux64_hook) {
++		return 0;
++	}
++
+ 	if (PE_parse_boot_argn("serialbaud", &new_uart_baud_rate, sizeof(new_uart_baud_rate))) {
+ 		/* Valid divisor? */
+ 		if (!((LEGACY_UART_CLOCK / 16) % new_uart_baud_rate)) {

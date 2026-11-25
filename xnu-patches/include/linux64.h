@@ -46,9 +46,10 @@ extern unsigned long linux64_slide;
 static inline unsigned
 linux64_cpu_slot(void)
 {
-	unsigned int eax, ebx;
+	unsigned int eax, ebx, ecx, edx;
 
-	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx) : "a"(1U), "c"(0U) : "memory");
+	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1U), "c"(0U) : "memory");
+	(void)eax; (void)ecx; (void)edx;
 	return LINUX64_CPU_SLOT(ebx >> 24);
 }
 #else

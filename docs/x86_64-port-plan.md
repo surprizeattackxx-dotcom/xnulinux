@@ -597,3 +597,111 @@ sudo rmmod fki
 - `x86 DRAM must be below 4 GiB` — the allocation did not land in DMA32; stop and report.
 - `x86 window slot in use by Linux: 0` — stop; do not force it.
 - Hang with no further `xnu:` lines — reboot; `stop_run` needs a host call to be seen.
+
+## Guest test results (2026-11-24, KVM guest on the host's own kernel image)
+
+The first host `insmod` hard-reset the SteamOS box (triple fault, no log). Test harness since: `/home/deck/xnulinux-build/vmtest/`
+(`build.sh` packs fki.ko, xnu.ko and kernel.development into an initramfs; `run.sh`, `run-pause.sh` for a paused guest plus
+QEMU monitor registers via `mon.py`, `run-gdb.sh` + `gdbcmds` for the first Linux exception). Always test there before the host.
+
+Faults found and fixed, in the order they appeared (each hid the next):
+
+1. IBT (`CONFIG_X86_KERNEL_IBT`): fki called unexported `kallsyms_lookup_name` and `flush_tlb_all` indirectly, but their ENDBR is
+   sealed. Fixed with a `push target; ret` trampoline (`fki_ibt_call1`).
+2. Entering XNU: no ENDBR landing pads in XNU, so IBT enforcement is turned off in `IA32_S_CET` while XNU runs.
+3. CR4 and S_CET were not saved or restored around the world switch; now they are (PCID-safe CR3/CR4 ordering).
+4. XNU `PE_boot_args()` read `NULL->CommandLine` (address 8) because `pal_serial_init()` runs before `PE_init_platform()`. Hardware's
+   boot identity map hid it. Returns "" while `PE_state.bootArgs` is NULL (apply-linux64-x86.py, patch 0006).
+5. XNU `serial_init()` probed MMIO UARTs through the unmapped physmap. Skipped when `linux64_hook` is set.
+6. `LTR` #GP on a busy TSS descriptor, and Linux's GDT is read-only while CR0.WP cannot be cleared under CR4.CET. Linux's TR is
+   reloaded through the GDT's writable direct-map alias (`fki_gdt_rw_alias()`), XNU's by clearing the busy bit directly.
+7. `rdmsr_r9` dropped the low 32 bits of every MSR it read (Linux's saved GS base was garbage) and the upcall frame overlapped `a1`/`a2`.
+
+Result: XNU boots under the host world switch, runs, panics through the hook with `Device tree pointer outside of device tree region`
+(boot_args carries no device tree), the host ends the run, `xnu.ko` returns and the guest powers off cleanly.
+Next: build a minimal flattened device tree in `build_boot_x86` (`deviceTreeP`/`deviceTreeLength`).
+
+## Device tree, slide and CPU identification (2026-11-24, later)
+
+Result on the real CPU earlier that night was the device-tree panic. Since then, in the VM (`vmtest/iter.sh`, `XNU=1` also rebuilds the kernel):
+
+1. `build_boot_x86` now writes a minimal Apple device tree (`/chosen` with a 256-byte `random-seed`, `/efi/platform` with
+   FSB/TSC/CPU frequencies from `tsc_khz`) and sets `deviceTreeP`/`deviceTreeLength`; `ksize` now covers boot args, memory map
+   and tree (XNU hands out free memory from `kaddr+ksize`).
+2. XNU's vstart touches physical addresses directly (`bzero(physfree)`), so XNU gets a bootstrap PML4 (`build_x86_bootstrap_cr3`):
+   identity map of its DRAM block + Linux's kernel half. vstart is passed boot_args' physical address.
+3. XNU requires virtual = physical | 0xffffff8000000000, but the block sits at an arbitrary physical address and Linux owns 1 MiB.
+   The image is now slid by the block's physical address: `macho_rebase_locrel()` applies the kernel's 143,086 classic local
+   relocations (r_address relative to the first writable segment; 14 are 32-bit absolutes in __HIB), `macho_slide_header()`
+   slides the in-memory header, and the window maps VA = base + physical. The block must lie below 1 GiB (one PD).
+4. `cpuid_set_cpufamily()` panics "Unsupported CPU" on anything newer than Comet Lake (this host is Alder Lake): unknown Intel
+   family-6 models map to Comet Lake when hosted (apply-linux64-x86.py, patch 0006).
+
+Current state: XNU runs through cpuid, installs its own GDT/IDT/TSS, then page-faults on a bogus instruction fetch (`RIP =
+0x1f8bfbff`, looks like a CPUID feature word used as a function pointer) after returning through `ml_set_interrupts_enabled`;
+the nested faults then overflow the stack and the guest triple-faults. Not yet diagnosed.
+
+HOST WARNING: `osfmk/i386/lapic_native.c`, `lapic.c`, `mp.c`, `acpi.c` and `cpu.c` have no hosted guard; `i386_init` calls
+`LAPIC_INIT()`/`lapic_configure()`. Once XNU gets that far it programs the REAL local APIC (and PIT/PIC/IOAPIC paths). Do not run
+`host-test.sh` (it now refuses without `HOST_OK=1`) until those are guarded or virtualized; keep testing in the VM.
+
+## Progress after the slide (2026-11-24, night)
+
+Each of these was found in the VM, in this order:
+
+1. **XNU's own page tables did not map the host.** XNU builds and loads its own PML4 in `Idle_PTs_init()`, so the module's text
+   and data, the world save area and Linux's direct map vanished (stale global TLB entries hid it at first). `xnu.ko` now
+   publishes a copy of Linux's PML4 and of the PDPT under PML4[511] (`linux64_hostmap`); `Idle_PTs_init` grafts Linux's
+   kernel-half slots that XNU left empty and PDPT[510]/[511] (Linux text and module area) before the CR3 load. XNU claims PML4
+   slots 511, 510, 509 and 493; the module refuses to load if Linux uses 493.
+2. **`tsc_init` asserted `N != 0`** (CPUID leaf 0x15 is zero in a VM): a hosted XNU uses the TSC/FSB frequencies from
+   `/efi/platform`.
+3. **Segment registers were never swapped.** After an upcall XNU resumed with Linux's CS (0x10), so its `ks_dispatch` took a
+   kernel fault for a user fault and loaded a NULL stack (double fault). The world switch now saves/restores CS (far return),
+   SS, DS, ES and the FS base for both worlds.
+4. Test harness: `fki.ko contig_lo_mb=` pins where the DRAM block lands (the VM uses 256, so the slide is 0x10000000 and gdb
+   breakpoints on slid XNU addresses are reproducible). `vmtest/gdb-xnu.sh <unslid-addr>`, `mon3.py`, `iter.sh` (XNU=1 rebuilds the kernel).
+
+Patch 0006 was regenerated as the full diff of the 19 touched files against pristine `xnu-src` (applies cleanly).
+
+Current failure: after the first upcall returns, XNU takes a #PF (error 3, write to a present page) at a Linux module data
+address while inside its doublemapped IDT stub (the stub shows `testb $1,(%rax)` with RAX = that address), and the fault repeats
+until the stack overflows (triple fault). It never reaches `kernel_trap`. Not yet diagnosed; suspects: the PTE flags of the
+grafted module-data pages, a stale global TLB entry, or the IDT stub's own data dependency.
+
+## Progress, 2026-11-25: XNU reaches IOKit and its idle loop in the VM
+
+Order of discovery (each fix exposed the next failure):
+
+1. **Segment constants for XNU.** XNU never reloads CS/SS/DS/ES itself, so the values saved at an upcall are the host's. Resume
+   with XNU's fixed ones (CS 0x08, null data selectors).
+2. **`linux64_cpu_slot()` cpuid clobber.** The inline asm declared only EAX/EBX as outputs; CPUID also writes ECX/EDX, and the
+   compiler kept a pointer in RDX, so XNU jumped to the feature word 0x1f8bfbff.
+3. **ACPI.** `acpi_count_enabled_logical_processors()` walked a non-existent EFI table forever; hosted XNU reports one CPU.
+4. **kalloc.** A bare kernel reports `KCFormatDynamic`; treat it as Static. The compiler has no typed-allocation signatures, so
+   every fixed/var view is classified data and the lists are legitimately empty (guards in `create_iterators_fixed`,
+   `create_zones_fixed`, the var init). Typed zones are therefore not used: pointer-containing types land in the data heap.
+   Revisit if the toolchain gains `__builtin_xnu_type_signature`.
+5. **World switch stack.** XNU runs on kmem thread stacks that do not exist under Linux's CR3. The upcall copies its 40-byte frame
+   to a host stack (`host_stack_top`, kzalloc'd) before touching anything else. `OBJECT_FILES_NON_STANDARD` is not enough for
+   objtool on the module; `UNWIND_HINT_UNDEFINED` after the stack switch is.
+6. **Hook runs under XNU's CR3.** Hook ABI passes raw XNU pointers, so host code must see XNU's address space. XNU's tables carry
+   Linux's kernel half (grafted), so the upcall keeps XNU's CR3 and only swaps CR4/S_CET, clears CR0.TS (XNU keeps it set for lazy
+   FPU; Linux's blake2s in `get_random_bytes` takes #NM otherwise) and restores XNU's CR0 on resume.
+7. **XCR0.** XNU enables its own XSAVE feature set; without restoring Linux's XCR0 Linux's `xrstors` #GPs on return to user.
+   XCR0 is now saved/restored per world.
+8. **corecrypto.** No corecrypto kext in a bare kernel: host-backed fallbacks for `crypto_random_uniform`,
+   `crypto_random_kmem_ctx_size`, `crypto_random_kmem_init` (generate already had one).
+9. **Platform expert.** `IOLinux64Platform` (in `IOPlatformExpert.cpp`, personality in `KernelConfigTables.cpp`, probe score 1000)
+   takes the platform device instead of `IOPanicPlatform`; on a Mac this class is a kext in the kernelcache.
+10. **`ml_set_interrupts_enabled`.** `ast_taken_kernel()` asserts interrupts off; the hosted path now clears the virtual flag around it.
+
+Result: XNU boots through IOKit power management and reaches its idle loop ("XNU idle, count 1"); patch 0006 regenerated (23 files).
+
+### What is missing before userland
+- **Root filesystem.** The module has `ramdisk=`, `disk=`, `trustcache=`, `bootargs=` plumbing from the arm64 port, but `build_boot_x86`
+  does not publish a ramdisk (`/chosen/memory-map` md-base/md-size) yet, and the root is APFS: the AppleAPFS kext is not in a bare
+  kernel. The Tahoe 25G342 update asset (`~/xnulinux-build/tahoe`) has `x86_64SURamDisk.dmg` (APFS, x86_64 launchd/dyld/libSystem) but
+  no kernelcache/kexts for x86; kexts would have to come from `payloadv2` (patch format) or be built from source.
+- **Host safety.** XNU still programs the real APIC (TSC deadline timer enabled) and has MP/ACPI paths without hosted guards; the
+  host script stays behind `HOST_OK=1`.

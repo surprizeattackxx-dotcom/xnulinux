@@ -42,6 +42,26 @@
 #define W_XIDT 304
 #define W_XGDT 320
 #define W_XTR 336
+#define W_LCR4 344
+#define W_LSCET 352
+#define W_XCR4 360
+#define W_LGDTRW 368
+#define W_LCS 376
+#define W_LSS 384
+#define W_LDS 392
+#define W_LES 400
+#define W_LFSB 408
+#define W_XCS 416
+#define W_XSS 424
+#define W_XDS 432
+#define W_XES 440
+#define W_XFSB 448
+#define MSR_FS_BASE 0xc0000100
+#define W_HSTK 456
+#define W_XCR0 464
+#define W_LXCR0 472
+#define W_XXCR0 480
+#define MSR_S_CET 0x6a2
 
 #define MSR_GS_BASE 0xc0000101
 #define MSR_KERNEL_GS_BASE 0xc0000102
@@ -50,8 +70,10 @@
 .macro rdmsr_r9 msr
 	movl	$\msr, %ecx
 	rdmsr
+	movl	%eax, %eax			/* zero-extend the low half: it was being dropped */
 	shlq	$32, %rdx
-	orq	%rdx, %r9
+	orq	%rdx, %rax
+	movq	%rax, %r9
 .endm
 
 /* Write %r9 to an MSR (clobbers %rax/%rdx/%rcx, preserves %r9). */
@@ -63,18 +85,227 @@
 	wrmsr
 .endm
 
+
+/*
+ * CR4 and CET state. XNU rewrites CR4 (PCIDE, SMEP, CET off, ...) and its code has no ENDBR landing pads, but Linux
+ * runs with CR4.CET and IA32_S_CET.ENDBR_EN set, so the first indirect jump into XNU would raise #CP. While XNU runs
+ * IBT enforcement is turned off; Linux's CR4 and S_CET are saved on entry and put back on every return to Linux.
+ * Loading a CR3 with PCID bits needs CR4.PCIDE already set, and setting PCIDE needs CR3[11:0] == 0, so CR3 is loaded
+ * twice (without, then with the PCID) around the final CR4 write.
+ */
+.macro SAVE_LINUX_CR4
+	movq	%cr4, %r9
+	movq	%r9, W_LCR4(%r8)
+	movq	$0, W_LSCET(%r8)
+	btq	$23, %r9			/* CR4.CET */
+	jnc	.Lsl\@
+	movl	$MSR_S_CET, %ecx
+	rdmsr
+	shlq	$32, %rdx
+	orq	%rdx, %rax
+	movq	%rax, W_LSCET(%r8)
+.Lsl\@:
+.endm
+
+/* IBT enforcement off (only if Linux had it on), for as long as XNU runs. */
+.macro IBT_OFF
+	movq	W_LSCET(%r8), %rax
+	testq	%rax, %rax
+	jz	.Lio\@
+	btrq	$2, %rax			/* ENDBR_EN */
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_S_CET, %ecx
+	wrmsr
+.Lio\@:
+.endm
+
+/* Load CR4 = \cr4 and CR3 = \cr3 (save-area offsets of the pair), in the order the CPU accepts. */
+.macro LOAD_CR34 cr3 cr4
+	movq	\cr4(%r8), %r9
+	btrq	$17, %r9			/* PCIDE off first */
+	movq	%r9, %cr4
+	movq	\cr3(%r8), %r9
+	andq	$~0xfff, %r9
+	movq	%r9, %cr3
+	movq	\cr4(%r8), %r9
+	movq	%r9, %cr4
+	movq	\cr3(%r8), %r9
+	movq	%r9, %cr3
+.endm
+
+/* Everything of Linux's CR/CET state, for the return to Linux. */
+.macro RESTORE_LINUX_CR_HOOK
+	/* hook calls see XNU's address space (a1 is a pointer into XNU memory); XNU's tables carry Linux's whole kernel half */
+	LOAD_CR34 W_XCR3 W_LCR4
+	clts
+	movq	W_LSCET(%r8), %rax
+	testq	%rax, %rax
+	jz	.Lrh\@
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_S_CET, %ecx
+	wrmsr
+.Lrh\@:
+.endm
+
+.macro RESTORE_LINUX_CR
+	LOAD_CR34 W_LCR3 W_LCR4
+	clts
+	movq	W_LSCET(%r8), %rax
+	testq	%rax, %rax
+	jz	.Lrl\@
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_S_CET, %ecx
+	wrmsr
+.Lrl\@:
+.endm
+
+
+/*
+ * LTR faults (#GP) when the TSS descriptor is already marked busy, and it also writes the busy bit back into the GDT, which
+ * faults (#PF) on a read-only mapping. Linux's own GDT is read-only (cpu_entry_area) and CR0.WP cannot be cleared under
+ * CR4.CET, so Linux's TR is reloaded the way load_direct_gdt()/load_fixmap_gdt() do it: point GDTR at the writable alias,
+ * clear the busy bit, LTR, then put the read-only GDT back. XNU's GDT is ordinary writable memory: clear the bit, LTR.
+ */
+.macro LTR_LINUX
+	subq	$16, %rsp
+	movzwl	W_LGDT(%r8), %eax
+	movw	%ax, (%rsp)
+	movq	W_LGDTRW(%r8), %rdx
+	movq	%rdx, 2(%rsp)
+	lgdt	(%rsp)
+	movzwl	W_LTR(%r8), %eax
+	andl	$0xfff8, %eax
+	addq	%rax, %rdx
+	andb	$0xfd, 5(%rdx)		/* busy (type 0xb) -> available (0x9) */
+	movzwl	W_LTR(%r8), %eax
+	ltr	%ax
+	lgdt	W_LGDT(%r8)
+	addq	$16, %rsp
+.endm
+
+.macro LTR_XNU
+	movzwl	W_XTR(%r8), %eax
+	movq	W_XGDT+2(%r8), %rdx
+	andl	$0xfff8, %eax
+	addq	%rax, %rdx
+	andb	$0xfd, 5(%rdx)		/* busy -> available */
+	movzwl	W_XTR(%r8), %eax
+	ltr	%ax
+.endm
+
+/*
+ * Segment registers. Each world has its own GDT and its own selector values (Linux: CS 0x10, SS null; XNU: CS 0x8, SS 0x18), and
+ * CS decides "kernel or user?" in both kernels' exception stubs, so swapping the GDT is not enough: reload CS (far return),
+ * SS, DS, ES and the FS base (Linux's holds the current task's TLS) together with it. The GDT must already be the right one.
+ */
+.macro SAVE_XCR0 field
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	xorl	%ecx, %ecx
+	xgetbv
+	shlq	$32, %rdx
+	orq	%rdx, %rax
+	movq	%rax, \field(%r8)
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
+.endm
+
+.macro LOAD_XCR0 field
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	movq	\field(%r8), %rax
+	testq	%rax, %rax
+	jz	.Lxc\@
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xorl	%ecx, %ecx
+	xsetbv
+.Lxc\@:
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
+.endm
+
+.macro SAVE_SEGS cs ss ds es fsb
+	xorl	%eax, %eax
+	movw	%cs, %ax
+	movq	%rax, \cs(%r8)
+	movw	%ss, %ax
+	movq	%rax, \ss(%r8)
+	movw	%ds, %ax
+	movq	%rax, \ds(%r8)
+	movw	%es, %ax
+	movq	%rax, \es(%r8)
+	xorq	%r9, %r9
+	rdmsr_r9 MSR_FS_BASE
+	movq	%r9, \fsb(%r8)
+.endm
+
+/*
+ * XNU never reloads CS/SS/DS/ES itself (it relies on the descriptor caches it was entered with), so what is saved at an upcall is the
+ * host's own selectors, which mean something else in XNU's GDT (0x18 is a ring-3 code segment there). XNU's GDT is fixed:
+ * KERNEL64_CS 0x08, null data selectors.
+ */
+.macro XNU_SEL_CONST
+	movq	$0x08, W_XCS(%r8)
+	movq	$0, W_XSS(%r8)
+	movq	$0, W_XDS(%r8)
+	movq	$0, W_XES(%r8)
+.endm
+
+.macro LOAD_SEGS cs ss ds es fsb
+	movq	\ss(%r8), %rax
+	movw	%ax, %ss
+	movq	\ds(%r8), %rax
+	movw	%ax, %ds
+	movq	\es(%r8), %rax
+	movw	%ax, %es
+	movq	\fsb(%r8), %r9
+	wrmsr_r9 MSR_FS_BASE
+	pushq	\cs(%r8)
+	leaq	.Lcs\@(%rip), %rax
+	pushq	%rax
+	lretq
+.Lcs\@:
+.endm
+
+/*
+ * Trace markers for the VM harness: with -DXNU_DEBUGCON each DBGC writes one byte to port 0xe9 (QEMU's -debugcon), so the last
+ * marker before a fault shows how far the world switch got without a debugger. Compiled out otherwise.
+ */
+#ifdef XNU_DEBUGCON
+.macro DBGC ch
+	pushq	%rax
+	pushq	%rdx
+	movl	$\ch, %eax
+	movw	$0xe9, %dx
+	outb	%al, %dx
+	popq	%rdx
+	popq	%rax
+.endm
+#else
+.macro DBGC ch
+.endm
+#endif
+
 /*
  * Restore all Linux state and return to the caller of xnu_world_switch_in. r8 = this
  * CPU's save area, r12 = result. Expanded inside each function so objtool sees a real
  * return in each and never mistakes a world switch for a noreturn function.
  */
 .macro WORLD_EXIT
-	movq	W_LCR3(%r8), %r9
-	movq	%r9, %cr3
+	RESTORE_LINUX_CR
 	lidt	W_LIDT(%r8)
 	lgdt	W_LGDT(%r8)
-	movzwl	W_LTR(%r8), %eax
-	ltr	%ax
+	LTR_LINUX
+	LOAD_SEGS W_LCS W_LSS W_LDS W_LES W_LFSB
+	LOAD_XCR0 W_LXCR0
 	movq	W_LGS(%r8), %r9
 	wrmsr_r9 MSR_GS_BASE
 	movq	W_LKGS(%r8), %r9
@@ -134,6 +365,9 @@ SYM_FUNC_START(xnu_world_switch_in)
 	movq	%r9, W_LKGS(%r8)
 	movq	%cr3, %r9
 	movq	%r9, W_LCR3(%r8)
+	SAVE_LINUX_CR4
+	SAVE_SEGS W_LCS W_LSS W_LDS W_LES W_LFSB
+	SAVE_XCR0 W_LXCR0
 	sidt	W_LIDT(%r8)
 	sgdt	W_LGDT(%r8)
 	str	%ax
@@ -158,7 +392,7 @@ SYM_FUNC_START(xnu_world_switch_in)
 2:	movq	W_XCR3(%r8), %r9
 	testq	%r9, %r9
 	jz	3f
-	movq	%r9, %cr3
+	LOAD_CR34 W_XCR3 W_XCR4
 3:	cmpw	$0, W_XIDT(%r8)
 	je	4f
 	lidt	W_XIDT(%r8)
@@ -167,8 +401,14 @@ SYM_FUNC_START(xnu_world_switch_in)
 	lgdt	W_XGDT(%r8)
 5:	cmpw	$0, W_XTR(%r8)
 	je	6f
-	ltr	W_XTR(%r8)
+	LTR_XNU
 6:
+	cmpq	$0, W_XCS(%r8)
+	je	.Lfirst_entry
+	XNU_SEL_CONST
+	LOAD_SEGS W_XCS W_XSS W_XDS W_XES W_XFSB
+.Lfirst_entry:
+	IBT_OFF
 	movq	8(%rsp), %r11			/* fn */
 	movq	16(%rsp), %rdi			/* arg */
 	movq	%r8, %r12			/* r12 is callee-saved across fn and xnu_hook */
@@ -205,12 +445,13 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 	pushq	%r13
 	pushq	%r14
 	pushq	%r15
-	subq	$24, %rsp
+	subq	$40, %rsp
 	movq	%rdi, 0(%rsp)
 	movq	%rsi, 8(%rsp)
 	movq	%rdx, 16(%rsp)
-	movq	%rcx, 20(%rsp)
+	movq	%rcx, 24(%rsp)
 	movq	%rdi, %r8
+	DBGC 65
 
 	movq	%rbx, W_XRBX(%r8)
 	movq	%rbp, W_XRBP(%r8)
@@ -228,19 +469,47 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 	movq	%r9, W_XKGS(%r8)
 	movq	%cr3, %r9
 	movq	%r9, W_XCR3(%r8)
+	movq	%cr4, %r9
+	movq	%r9, W_XCR4(%r8)
+	movq	%cr0, %r9
+	movq	%r9, W_XCR0(%r8)
+	SAVE_XCR0 W_XXCR0
+	SAVE_SEGS W_XCS W_XSS W_XDS W_XES W_XFSB
 	sidt	W_XIDT(%r8)
 	sgdt	W_XGDT(%r8)
 	str	%ax
 	movzwl	%ax, %eax
 	movq	%rax, W_XTR(%r8)
 
+	/*
+	 * XNU runs on thread stacks it allocated in its own kernel map; those addresses do not exist under Linux's CR3. Move the
+	 * 40-byte argument frame to a host-owned stack (in Linux's direct map, which XNU's tables also carry) before CR3 changes.
+	 * The XNU stack is left untouched; W_XRSP brings it back on resume.
+	 */
+	movq	W_HSTK(%r8), %rax
+	subq	$40, %rax
+	movq	0(%rsp), %r9
+	movq	%r9, 0(%rax)
+	movq	8(%rsp), %r9
+	movq	%r9, 8(%rax)
+	movq	16(%rsp), %r9
+	movq	%r9, 16(%rax)
+	movq	24(%rsp), %r9
+	movq	%r9, 24(%rax)
+	movq	32(%rsp), %r9
+	movq	%r9, 32(%rax)
+	movq	%rax, %rsp
+	UNWIND_HINT_UNDEFINED
+
 	/* Hand Linux its own machine state back before any C code here touches `current`. */
-	movq	W_LCR3(%r8), %r9
-	movq	%r9, %cr3
+	DBGC 66
+	RESTORE_LINUX_CR_HOOK
+	DBGC 98
 	lidt	W_LIDT(%r8)
 	lgdt	W_LGDT(%r8)
-	movzwl	W_LTR(%r8), %eax
-	ltr	%ax
+	LTR_LINUX
+	LOAD_SEGS W_LCS W_LSS W_LDS W_LES W_LFSB
+	LOAD_XCR0 W_LXCR0
 	movq	W_LGS(%r8), %r9
 	wrmsr_r9 MSR_GS_BASE
 	movq	W_LKGS(%r8), %r9
@@ -248,26 +517,37 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 
 	movq	8(%rsp), %rdi			/* stage */
 	movq	16(%rsp), %rsi			/* a1 */
-	movq	20(%rsp), %rdx			/* a2 */
+	movq	24(%rsp), %rdx			/* a2 */
 	movq	%r8, %r12
+	DBGC 67
 	call	xnu_hook
+	DBGC 68
 	testq	%rax, %rax
 	jnz	9f
 	movq	%r12, %r8
 
 	/* Resume XNU with exactly the machine state it left with. */
-	movq	W_XCR3(%r8), %r9
-	movq	%r9, %cr3
+	LOAD_CR34 W_XCR3 W_XCR4
+	movq	W_XCR0(%r8), %r9
+	movq	%r9, %cr0
+	LOAD_XCR0 W_XXCR0
+	DBGC 69
+	IBT_OFF
 	lidt	W_XIDT(%r8)
 	lgdt	W_XGDT(%r8)
-	movzwl	W_XTR(%r8), %eax
-	ltr	%ax
+	DBGC 70
+	LTR_XNU
+	DBGC 71
+	XNU_SEL_CONST
+	LOAD_SEGS W_XCS W_XSS W_XDS W_XES W_XFSB
+	DBGC 72
 	movq	W_XGS(%r8), %r9
 	wrmsr_r9 MSR_GS_BASE
 	movq	W_XKGS(%r8), %r9
 	wrmsr_r9 MSR_KERNEL_GS_BASE
+	DBGC 73
 	movq	W_XRSP(%r8), %rsp
-	addq	$24, %rsp
+	addq	$40, %rsp
 	movq	W_XRBX(%r8), %rbx
 	movq	W_XRBP(%r8), %rbp
 	movq	W_XR12(%r8), %r12

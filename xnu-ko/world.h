@@ -28,6 +28,17 @@ struct xnu_world {
 	unsigned long long xnu_gs_base, xnu_kernel_gs_base, xnu_cr3;
 	struct xnu_dtreg xnu_idt, xnu_gdt;
 	unsigned long long xnu_tr;
+	/* CR4/CET: Linux's CR4 and IA32_S_CET (0 if CR4.CET was off), XNU's CR4 across an upcall; the writable alias of Linux's GDT */
+	unsigned long long linux_cr4, linux_s_cet, xnu_cr4, linux_gdt_rw;
+	/* segment registers and FS base of each world: CS, SS, DS, ES, FS base (XNU values are zero until its first upcall) */
+	unsigned long long linux_cs, linux_ss, linux_ds, linux_es, linux_fsbase;
+	unsigned long long xnu_cs, xnu_ss, xnu_ds, xnu_es, xnu_fsbase;
+	/* top of a stack that exists in Linux's address space: XNU's own stacks (kmem) are not mapped once CR3 is Linux's */
+	unsigned long long host_stack_top;
+	/* XNU's CR0 across an upcall: it keeps CR0.TS set (lazy FPU), Linux code must not run with it */
+	unsigned long long xnu_cr0;
+	/* XCR0 of each world: XNU enables its own XSAVE feature set; a mismatch makes Linux's xrstors #GP */
+	unsigned long long linux_xcr0, xnu_xcr0;
 };
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_rbx) == 0, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_gs_base) == 56, "x86 world layout");
@@ -44,7 +55,16 @@ _Static_assert(sizeof(struct fki_pac_keys) == 88, "fki_pac_keys layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, xnu_idt) == 304, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, xnu_gdt) == 320, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, xnu_tr) == 336, "x86 world layout");
-_Static_assert(sizeof(struct xnu_world) == 352, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, linux_cr4) == 344, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, linux_s_cet) == 352, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_cr4) == 360, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, linux_cs) == 376, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_cs) == 416, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_fsbase) == 448, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, host_stack_top) == 456, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_cr0) == 464, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, linux_xcr0) == 472, "x86 world layout");
+_Static_assert(sizeof(struct xnu_world) == 496, "x86 world layout");
 #else
 struct xnu_world {
 	unsigned long long linux_regs[14];	/* 0: x19..x28, x29, x30, sp, irq cookie */
