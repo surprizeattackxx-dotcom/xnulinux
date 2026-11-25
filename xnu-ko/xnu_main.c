@@ -1190,9 +1190,18 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		static unsigned char x86_seed[256];
 
 		fki_random(x86_seed, sizeof(x86_seed));
-		adt_node(&a, 2, 0);				/* /chosen */
+		u64_t off_rd = (off_dt + 0x10000 + 0xfff) & ~0xfffULL;	/* the root RAM disk follows the device tree (page aligned) */
+
+		adt_node(&a, 2, rd_size ? 1 : 0);		/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
 		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
+		if (rd_size) {
+			u64_t rdp[2] = { phys + off_rd, rd_size };
+
+			adt_node(&a, 2, 0);			/* /chosen/memory-map: IOKitBSDInit turns RAMDisk into /dev/md0 */
+			adt_prop_str(&a, "name", "memory-map");
+			adt_prop(&a, "RAMDisk", rdp, sizeof(rdp));
+		}
 		adt_node(&a, 2, 1);				/* /efi */
 		adt_prop_str(&a, "name", "efi");
 		adt_prop_str(&a, "firmware-abi", "EFI64");
@@ -1215,6 +1224,13 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		/* kaddr+ksize is where XNU starts handing out free memory: it must cover the boot args, map and tree too */
 		ba->kaddr = (u32)(phys + image_off);
 		ba->ksize = (u32)(((off_dt + adt_size(&a) + 0xfff) & ~0xfffULL) - image_off);
+		if (rd_size) {
+			if (off_rd + rd_size + 0x100000 > size) { logs("xnu: x86 RAM disk does not fit the DRAM block"); return 0; }
+			x_memcpy(base_va + off_rd, rd_data, rd_size);
+			ba->ksize = (u32)(((off_rd + rd_size + 0xfff) & ~0xfffULL) - image_off);
+			logkv("xnu: x86 root RAM disk phys", phys + off_rd);
+			logkv("xnu: x86 root RAM disk bytes", rd_size);
+		}
 	}
 	ba->PhysicalMemorySize = size;
 	ba->bootMemStart = phys;
