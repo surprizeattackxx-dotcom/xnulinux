@@ -59,9 +59,9 @@ def main():
     kernel_hdr_end = 32 + sizeofcmds
     if first_sect_fo is None:
         raise SystemExit('kernel has no sections')
-    if not (kernel_hdr_end < hdr_off and hdr_off + 0x1000 <= first_sect_fo):
+    if not (kernel_hdr_end < hdr_off and hdr_off + 0x2000 <= first_sect_fo):
         raise SystemExit('no room for the collection header: kernel header ends at %#x, first section at %#x' % (kernel_hdr_end, first_sect_fo))
-    if any(data[hdr_off:hdr_off + 0x1000]):
+    if any(data[hdr_off:hdr_off + 0x2000]):
         raise SystemExit('padding at %#x is not zero' % hdr_off)
 
     cmds = []
@@ -70,7 +70,17 @@ def main():
         return struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72, name.encode().ljust(16, b'\0'), va, vsz, fo, fsz, mp, ip, 0, 0)
 
     cmds.append(segcmd('__TEXT', text_va + hdr_off, 0x1000, hdr_off, 0x1000, 5, 5))
+    # __PRELINK_INFO,__info: the kext info plist XNU's KLDBootstrap reads (here: no kexts), in the page after the header
+    plist = (b'<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+             b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>_PrelinkInfoDictionary</key>'
+             b'<array></array></dict></plist>\0')
+    data[hdr_off + 0x1000:hdr_off + 0x1000 + len(plist)] = plist
+    info_va = text_va + hdr_off + 0x1000
+    cmds.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72 + 80, b'__PRELINK_INFO'.ljust(16, b'\0'), info_va, 0x1000, hdr_off + 0x1000, 0x1000, 3, 3, 1, 0)
+                + struct.pack('<16s16s2Q8I', b'__info'.ljust(16, b'\0'), b'__PRELINK_INFO'.ljust(16, b'\0'), info_va, len(plist), hdr_off + 0x1000, 0, 0, 0, 0, 0, 0, 0))
     for name, va, vsz, fo, fsz, mp, ip in segs:
+        if name in ('__PRELINK_INFO', '__PRELINK_TEXT') and not vsz:
+            continue
         cmds.append(segcmd('__TEXT_EXEC' if name == '__TEXT' else name, va, vsz, fo, fsz, mp, ip))
     eid = b'com.apple.kernel\0'
     esz = (32 + len(eid) + 7) & ~7
