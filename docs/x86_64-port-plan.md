@@ -784,3 +784,5 @@ kext `__REGIONn` from `0xffffff800146c000`, `__LINKEDIT 0xffffff8003404000`. Our
 (`0x100000..0x18dc970`), which does not fit below Apple's kext region at 0x146c000 (0x136c000 available). Next: RELEASE_X86_64 build (size),
 then place our kernel's segments at Apple's addresses (or shift the kext set), re-encode chained pointers, keep Apple's `__PRELINK_INFO`.
 Verified helper: `tahoe/vtdiff.py` (vtable size diff; 277/306 same size, rest mostly neighbour artefacts, slot-level check delegated).
+
+**Vtable ABI, slot level (`tools/x86/vtslots.py`, subagent-built):** all 306 kernel `__ZTV` vtables exist in both kernels with equal slot counts; 152 are identical and 154 differ only in slots Apple's export-only symtab cannot name; **0 order/count mismatches**. The earlier 8-byte size differences were artefacts of symbol-distance sizing. Limits: unnamed slots are unchecked, and this covers kernel vtables only (kext-defined classes are compiled together with the kexts). Not a proof of struct-layout compatibility.
