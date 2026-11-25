@@ -739,3 +739,13 @@ moves or changes; data references go through chained fixups (format 11). Builder
 symbol (the KC's own symtab) -> our kernel's address (our symtab), rewrite the rel32 (must stay within +-2 GiB: keep the collection and
 the kernel in one region), and rebind format-11 chained targets by the same symbol map; symbols our kernel lacks get a trapping stub
 that names the missing KPI. This is mechanical, no per-kext knowledge needed.
+
+### Host-safety work, 2026-11-25 (VM: still reaches "XNU idle" with all of it on)
+- **APIC layer** (`lapic_native.c`): hosted XNU gets a no-op register table, `lapic_init/configure/reinit` return early (APIC id 0, cpu map),
+  and every `rdmsr/wrmsr` in the file is shadowed when hosted. XNU's timers and IPIs reach Linux through `LINUX64_CALL_IDLE` / `_IPI`.
+- **MSR writes** (`proc_reg.h`): when hosted, `wrmsr` drops everything except FS/GS/KERNEL_GS base. XNU writes ~35 MSRs (LSTAR, STAR, FMASK,
+  SYSENTER_*, EFER, PAT, MTRRs, DEBUGCTL, perf counters, TSX/MCU controls) that would break Linux after the first upcall. When XNU's own
+  user entry is needed, swap LSTAR/STAR/FMASK per world instead of letting XNU write them.
+- **Known remaining host hazards before `HOST_OK=1`:** PAT (XNU expects the default PAT; Linux's differs at entries 1 and 5, matters for
+  WC/WT mappings), debug registers and DR7, MXCSR/x87 state, MP paths (`cpus=1`, no AP start), the NMI handler. The first real-CPU run
+  should use `cpus=1`, no devices, a short `kmax`, and the fsynced log.
