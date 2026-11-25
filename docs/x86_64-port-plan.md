@@ -773,3 +773,14 @@ behind `MACH_ASSERT`/`DEVELOPMENT`, and C++ vtable slot order of IOKit classes, 
 chained pointers are vtable slots, so a slot-order mismatch would corrupt calls silently. Mitigations to try, in order: build our kernel as
 RELEASE_X86_64; diff class vtable symbol lists between the two kernels (the KC kernel symtab has the `__ZTV...` names); compare
 `sizeof`-sensitive structs the kexts touch.
+
+### Fileset boot, 2026-11-25
+`tools/x86/mkfileset.py` wraps our MH_EXECUTE kernel into a kernel-only MH_FILESET (header in the `__TEXT` padding at +0x8000; kernel gets
+MH_DYLIB_IN_CACHE). `xnu.ko` finds the header in the staged file and sets `boot_args.Revision=1`, `KC_hdrs_vaddr`. In the VM (`KC=1 ./iter.sh`)
+XNU takes the fileset path (`i386_slide_and_rebase_image` slides every header; no module-side header slide) and gets to
+`KLDBootstrap::readStartupExtensions`, where it dereferences a NULL `__PRELINK_INFO,__info` (a kernel-only collection has none).
+Apple's real collection: kernel at `__TEXT_EXEC 0xffffff80002e8000`, `__PRELINK_INFO 0xcfc000 (4.5 MB)`, kernel `__DATA 0x1150000..0x146c000`,
+kext `__REGIONn` from `0xffffff800146c000`, `__LINKEDIT 0xffffff8003404000`. Our DEVELOPMENT kernel image is 0x17dc970 bytes
+(`0x100000..0x18dc970`), which does not fit below Apple's kext region at 0x146c000 (0x136c000 available). Next: RELEASE_X86_64 build (size),
+then place our kernel's segments at Apple's addresses (or shift the kext set), re-encode chained pointers, keep Apple's `__PRELINK_INFO`.
+Verified helper: `tahoe/vtdiff.py` (vtable size diff; 277/306 same size, rest mostly neighbour artefacts, slot-level check delegated).

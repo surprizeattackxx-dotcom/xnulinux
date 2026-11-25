@@ -1355,6 +1355,9 @@ static int fb_fn(void *arg)
 
 #define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
 
+#ifdef CONFIG_X86_64
+static u64_t x86_kc_hdr_phys;	/* physical address of the collection's top-level header; 0 when booting a bare kernel */
+#endif
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
 #ifdef CONFIG_X86_64
@@ -1371,7 +1374,32 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		logkv("xnu: x86 image slide", img.slide);
 		logkv("xnu: x86 relocations applied", (u64_t)(long long)n);
 		if (n < 0) return n;
-		segs = macho_slide_header(&img, &mh_unslid);
+		{
+			/*
+			 * A kernel linked into a kernel collection (MH_DYLIB_IN_CACHE) carries the collection's top-level MH_FILESET header
+			 * in its __TEXT padding (tools/x86/mkfileset.py). XNU then slides every header and symbol itself
+			 * (i386_slide_and_rebase_image), so nothing here slides the load commands; the boot args tell it where the header is.
+			 */
+			u64_t mh_vm = macho_text_mh(&img);
+			const struct mh64 *kh = (const struct mh64 *)img.file;
+
+			if (mh_vm && (kh->flags & 0x80000000U)) {
+				u64_t found = 0;
+
+				for (u64_t o = 0x1000; o + sizeof(struct mh64) < 0x100000 && o + sizeof(struct mh64) < img.file_size; o += 0x1000) {
+					const struct mh64 *t = (const struct mh64 *)(img.file + o);
+					if (t->magic == 0xfeedfacfU && t->filetype == MH_FILESET) { found = mh_vm + o + img.slide - XNU_WINDOW_BASE; break; }
+				}
+				if (!found) { logs("xnu: kernel is flagged as a collection member but no MH_FILESET header was found in its padding"); return -22; }
+				logkv("xnu: x86 kernel collection header phys", found);
+				x86_kc_hdr_phys = found;
+				((struct boot_args_x86 *)ba)->Revision = 1;
+				((struct boot_args_x86 *)ba)->KC_hdrs_vaddr = found;
+				segs = 0;
+			} else {
+				segs = macho_slide_header(&img, &mh_unslid);
+			}
+		}
 		logkv("xnu: load commands slid (segments)", (u64_t)(long long)segs);
 	}
 #else

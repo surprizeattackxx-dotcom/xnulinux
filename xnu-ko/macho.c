@@ -234,3 +234,15 @@ int macho_slide_header(struct xnu_image *img, u64_t *mh_unslid)
 	}
 	return n;
 }
+
+/* The unslid vmaddr of the kernel's own Mach-O header: its __TEXT segment at file offset 0 (0 if there is none). */
+u64_t macho_text_mh(struct xnu_image *img)
+{
+	u64_t mh_vm = 0;
+	FOR_EACH_LC(img, l) {
+		if (l->cmd == LC_SEGMENT_64 && !x_strncmp(((const struct seg64 *)l)->segname, "__TEXT", 16) &&
+		    ((const struct seg64 *)l)->fileoff == 0)
+			mh_vm = ((const struct seg64 *)l)->vmaddr;
+	}
+	return mh_vm;
+}
