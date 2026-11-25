@@ -767,7 +767,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		pg = p_alloc_contig(n, GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN, numa_node_id(), NULL);
 	} else {
 		unsigned long nr = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
-		unsigned long pfn, lo = PHYS_PFN(max_t(unsigned long, contig_lo_mb << 20, SZ_16M)), hi = PHYS_PFN(SZ_1G);	/* below 1 GiB: the XNU window is one page directory */
+		unsigned long pfn, lo = PHYS_PFN(max_t(unsigned long, contig_lo_mb << 20, SZ_16M)), hi = PHYS_PFN(SZ_4G);	/* below 4 GiB: the XNU window has one page directory per GiB */
 
 		pg = NULL;
 		if (!p_alloc_contig_range)

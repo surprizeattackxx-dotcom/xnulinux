@@ -120,7 +120,7 @@ static struct xnu_image img;
 static struct fki_region l2page;
 #endif
 #ifdef CONFIG_X86_64
-static struct fki_region x86_pdpage;
+static struct fki_region x86_pdpages[4];	/* one PD per GiB of the DRAM block (below 4 GiB) */
 static unsigned long long *x86_pdpt;
 static unsigned x86_pdpt_slot;
 #endif
@@ -1639,19 +1639,25 @@ static int run_m2b(void)
 	err = fki_window_l1(XNU_WINDOW_BASE, &x86_pdpt, &pdpt_pa);
 	if (err) { logs("xnu: no top-level table for the x86 window"); return err; }
 	x86_pdpt_slot = (XNU_WINDOW_BASE >> 30) & 511;
-	if (x86_pdpt[x86_pdpt_slot]) { logkv("xnu: x86 window slot in use by Linux:", x86_pdpt_slot); return -16; }
-	err = fki_contig_alloc(4096, &x86_pdpage);
-	if (err) return err;
 	{
-		unsigned long long *pd = x86_pdpage.va;
-		unsigned first = (unsigned)(img.region.pa >> 21), npg = (unsigned)(img.region.size >> 21);
+		u64_t lo = img.region.pa & ~0x1fffffULL, hi = (img.region.pa + img.region.size + 0x1fffffULL) & ~0x1fffffULL;
+		unsigned g0 = (unsigned)(lo >> 30), g1 = (unsigned)((hi - 1) >> 30);
 
-		if (img.region.pa + img.region.size > (1ULL << 30)) { logs("xnu: x86 DRAM must lie below 1 GiB (one PD)"); return -22; }
-		/* virtual = base + physical: XNU's static kernel region is ml_static_ptovirt(phys) = phys | 0xffffff8000000000 */
-		for (unsigned i = 0; i < npg; i++)
-			pd[first + i] = ((img.region.pa + ((u64_t)i << 21)) | (1ULL << 7) | 3ULL);
+		if (hi > 0x100000000ULL) { logs("xnu: x86 DRAM must lie below 4 GiB"); return -22; }
+		for (unsigned g = g0; g <= g1; g++)
+			if (x86_pdpt[x86_pdpt_slot + g]) { logkv("xnu: x86 window slot in use by Linux:", x86_pdpt_slot + g); return -16; }
+		/* virtual = base + physical: XNU's static kernel region is ml_static_ptovirt(phys) = phys | 0xffffff8000000000; one PD per GiB */
+		for (unsigned g = g0; g <= g1; g++) {
+			unsigned long long *pd;
+
+			err = fki_contig_alloc(4096, &x86_pdpages[g]);
+			if (err) return err;
+			pd = x86_pdpages[g].va;
+			for (u64_t a2 = (lo > ((u64_t)g << 30) ? lo : ((u64_t)g << 30)); a2 < hi && (a2 >> 30) == g; a2 += 0x200000ULL)
+				pd[(a2 >> 21) & 511] = a2 | (1ULL << 7) | 3ULL;
+			fki_window_set(&x86_pdpt[x86_pdpt_slot + g], x86_pdpages[g].pa | 3ULL);
+		}
 	}
-	fki_window_set(&x86_pdpt[x86_pdpt_slot], x86_pdpage.pa | 3ULL);
 	logs("xnu: x86 bootstrap window mapped");
 	err = build_x86_bootstrap_cr3(img.region.pa, img.region.size);
 	if (err) return err;
@@ -1795,11 +1801,13 @@ static void __exit xnu_exit(void)
 		if (last >= 0) fki_window_set(&window_l1[last], 0);
 	}
 #ifdef CONFIG_X86_64
-	if (x86_pdpt && x86_pdpt[x86_pdpt_slot]) {
-		x86_pdpt[x86_pdpt_slot] = 0;
-		fki_window_set(&x86_pdpt[x86_pdpt_slot], 0);
+	for (unsigned g = 0; g < 4; g++) {
+		if (x86_pdpt && x86_pdpages[g].va && x86_pdpt[x86_pdpt_slot + g]) {
+			x86_pdpt[x86_pdpt_slot + g] = 0;
+			fki_window_set(&x86_pdpt[x86_pdpt_slot + g], 0);
+		}
+		if (x86_pdpages[g].va) fki_contig_free(&x86_pdpages[g]);
 	}
-	if (x86_pdpage.va) fki_contig_free(&x86_pdpage);
 	free_x86_bootstrap_cr3();
 	if (img.region.va) fki_contig_free(&img.region);
 #else

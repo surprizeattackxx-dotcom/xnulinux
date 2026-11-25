@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Apply the x86_64 LINUX64 hosted machine layer to the staged XNU tree.
+
+Idempotent: each edit is asserted to be present exactly once, and a marker
+comment makes a second run a no-op. Keeps the native paths intact behind
+`if (!linux64_hook)`, so the same tree still boots on hardware.
+"""
+import os
+import sys
+
+TREE = "/home/deck/xnulinux-build/xnu12377"
+MARK = "/* LINUX64-X86 */\n"
+
+
+def edit(rel, old, new):
+    path = os.path.join(TREE, rel)
+    with open(path, "r") as f:
+        text = f.read()
+    if new in text:
+        print("already applied", rel)
+        return
+    n = text.count(old)
+    if n != 1:
+        sys.exit(f"{rel}: expected one anchor, found {n}: {old[:90]!r}")
+    with open(path, "w") as f:
+        f.write(text.replace(old, new, 1))
+    print("patched", rel)
+
+
+# ---------------------------------------------------------------- i386_init.c
+edit("osfmk/i386/i386_init.c",
+     "#include <libkern/kernel_mach_header.h>\n#include <mach/dyld_kernel_fixups.h>\n",
+     "#include <libkern/kernel_mach_header.h>\n#include <mach/dyld_kernel_fixups.h>\n"
+     + MARK + "#include <linux64/linux64.h>\n")
+
+edit("osfmk/i386/i386_init.c",
+     "static boot_args        *kernelBootArgs;\n",
+     "static boot_args        *kernelBootArgs;\n\n"
+     + MARK +
+     "/* The hosted machine layer's state; xnu.ko writes linux64_hook/slide before entering vstart. */\n"
+     "uintptr_t               linux64_hook;\n"
+     "uintptr_t               linux64_slide;\n"
+     "unsigned int            linux64_vint[LINUX64_CPU_SLOTS];\n"
+     "unsigned int            linux64_ipi_pending[LINUX64_CPU_SLOTS];\n"
+     "unsigned long           linux64_dbg[LINUX64_NCOUNTERS];\n")
+
+edit("osfmk/i386/i386_init.c",
+     "\tphysmap_base = new_physmap_base;\n\tphysmap_max = new_physmap_max;\n\tset_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));\n",
+     "\tphysmap_base = new_physmap_base;\n\tphysmap_max = new_physmap_max;\n"
+     "\tset_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));\n")
+
+edit("osfmk/i386/i386_init.c",
+     "__attribute__((noreturn))\nvoid\nvstart(vm_offset_t boot_args_start)\n",
+     MARK +
+     "/* LINUX64: a failed assert() has no XNU vector while hosted; let the host decide. */\n"
+     "void\n"
+     "linux64_assert_report(const char *file, int line, const char *expr)\n"
+     "{\n"
+     "\tstruct linux64_assert_info a = { file, line, expr };\n"
+     "\tlinux64_call(LINUX64_CALL_ASSERT, &a);\n"
+     "}\n\n"
+     "/* LINUX64: secondary CPUs are not started until the APIC-id to Linux-cpu map is in place. */\n"
+     "void linux64_cpu_entry(cpu_data_t *cpu_data_ptr);\n"
+     "void\n"
+     "linux64_cpu_entry(cpu_data_t *cpu_data_ptr)\n"
+     "{\n"
+     "\t(void)cpu_data_ptr;\n"
+     "\tpanic(\"LINUX64: x86 secondary CPU entry is not implemented\");\n"
+     "}\n\n"
+     "__attribute__((noreturn))\nvoid\nvstart(vm_offset_t boot_args_start)\n")
+
+edit("osfmk/i386/i386_init.c",
+     "\tif (is_boot_cpu) {\n\t\tvstart_idt_init(TRUE);\n\t\tpostcode(VSTART_IDT_INIT);\n\n"
+     "\t\t/*\n"
+     "\t\t * Ensure that any %gs-relative access results in an immediate fault\n"
+     "\t\t * until gsbase is properly initialized below\n"
+     "\t\t */\n\t\twrmsr64(MSR_IA32_GS_BASE, EARLY_GSBASE_MAGIC);\n",
+     "\tif (is_boot_cpu) {\n\t\tvstart_idt_init(TRUE);\n\t\tpostcode(VSTART_IDT_INIT);\n\n"
+     "\t\t/*\n"
+     "\t\t * Ensure that any %gs-relative access results in an immediate fault\n"
+     "\t\t * until gsbase is properly initialized below\n"
+     "\t\t */\n\t\twrmsr64(MSR_IA32_GS_BASE, EARLY_GSBASE_MAGIC);\n")
+
+edit("osfmk/i386/i386_init.c",
+     "\t\tcpu_data_alloc(TRUE);\n\n"
+     "\t\tcpu_desc_init(cpu_datap(0));\n"
+     "\t\tpostcode(VSTART_CPU_DESC_INIT);\n"
+     "\t\tcpu_desc_load(cpu_datap(0));\n\n"
+     "\t\tpostcode(VSTART_CPU_MODE_INIT);\n"
+     "\t\tcpu_syscall_init(cpu_datap(0)); /* cpu_syscall_init() will be\n"
+     "\t\t                                 * invoked on the APs\n"
+     "\t\t                                 * via i386_init_slave()\n"
+     "\t\t                                 */\n",
+     "\t\tcpu_data_alloc(TRUE);\n\n"
+     + MARK +
+     "\t\t/* LINUX64: XNU owns the IDT/GDT/TSS while it runs; the host saves and restores\n"
+     "\t\t * Linux's descriptors on every world transition. Keep XNU's own setup native. */\n"
+     "\t\tcpu_desc_init(cpu_datap(0));\n"
+     "\t\tpostcode(VSTART_CPU_DESC_INIT);\n"
+     "\t\tcpu_desc_load(cpu_datap(0));\n\n"
+     "\t\tpostcode(VSTART_CPU_MODE_INIT);\n"
+     "\t\tcpu_syscall_init(cpu_datap(0)); /* cpu_syscall_init() will be\n"
+     "\t\t                                 * invoked on the APs\n"
+     "\t\t                                 * via i386_init_slave()\n"
+     "\t\t                                 */\n")
+
+edit("osfmk/i386/i386_init.c",
+     "\t\t/* Switch to kernel's page tables (from the Boot PTs) */\n\t\tset_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));\n",
+     "\t\t/* Switch to kernel's page tables (from the Boot PTs) */\n"
+     "\t\tset_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));\n")
+
+# -------------------------------------------------------------- i386_vm_init.c
+edit("osfmk/i386/i386_vm_init.c",
+     "#include <libkern/kernel_mach_header.h>\n",
+     "#include <libkern/kernel_mach_header.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+edit("osfmk/i386/i386_vm_init.c",
+     "\tvm_kernel_slide     = base_address - static_base_address;\n\tif (args->kslide) {\n",
+     "\tvm_kernel_slide     = base_address - static_base_address;\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\t/* xnu.ko already slid and rebased the image; its slide is authoritative. */\n"
+     "\t\tvm_kernel_slide = (vm_offset_t)linux64_slide;\n"
+     "\t} else if (args->kslide) {\n")
+
+# --------------------------------------------------------------------- pmap.c
+edit("osfmk/x86_64/pmap.c",
+     "\tkernel_pmap->pm_eptp = 0;\n\n\tpmap_pcid_initialize_kernel(kernel_pmap);\n",
+     "\tkernel_pmap->pm_eptp = 0;\n\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\t/* Hand XNU's kernel root to the host: it copies our upper-half entries into\n"
+     "\t\t * Linux's CR3 so both kernels use one set of kernel mappings. */\n"
+     "\t\tlinux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)kernel_pmap->pm_pml4, 0);\n"
+     "\t}\n\n"
+     "\tpmap_pcid_initialize_kernel(kernel_pmap);\n")
+# pmap.c needs the header too; append after a stable early include
+edit("osfmk/x86_64/pmap.c",
+     "#include <mach/vm_param.h>\n",
+     "#include <mach/vm_param.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# ----------------------------------------------------------- machine_routines.c
+edit("osfmk/i386/machine_routines.c",
+     "#include <i386/machine_routines.h>\n",
+     "#include <i386/machine_routines.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+edit("osfmk/i386/machine_routines.c",
+     "boolean_t\nml_get_interrupts_enabled(void)\n{\n\tunsigned long flags;\n\n\t__asm__ volatile (\"pushf; pop\t%0\":  \"=r\" (flags));\n\treturn (flags & EFL_IF) != 0;\n}\n",
+     "boolean_t\nml_get_interrupts_enabled(void)\n{\n\tunsigned long flags;\n\n"
+     + MARK +
+     "\tif (linux64_hook)\n\t\treturn (LINUX64_VINT != 0);\n\n"
+     "\t__asm__ volatile (\"pushf; pop\t%0\":  \"=r\" (flags));\n\treturn (flags & EFL_IF) != 0;\n}\n")
+
+edit("osfmk/i386/machine_routines.c",
+     "boolean_t\nml_set_interrupts_enabled(boolean_t enable)\n{\n\tunsigned long flags;\n\tboolean_t istate;\n\n\t__asm__ volatile (\"pushf; pop\t%0\"  :  \"=r\" (flags));\n",
+     "boolean_t\nml_set_interrupts_enabled(boolean_t enable)\n{\n\tunsigned long flags;\n\tboolean_t istate;\n\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\t/* Hardware IF stays clear: Linux takes interrupts only during an upcall. */\n"
+     "\t\tistate = (LINUX64_VINT != 0);\n"
+     "\t\tLINUX64_VINT = (enable != FALSE);\n"
+     "\t\tif (enable && get_preemption_level() == 0 && (*ast_pending() & AST_URGENT)) {\n"
+     "\t\t\t/* real hardware enters ast_taken_kernel() through an interrupt gate, i.e. with interrupts off */\n"
+     "\t\t\tLINUX64_VINT = 0;\n"
+     "\t\t\tast_taken_kernel();\n"
+     "\t\t\tLINUX64_VINT = 1;\n"
+     "\t\t}\n"
+     "\t\treturn istate;\n"
+     "\t}\n\n"
+     "\t__asm__ volatile (\"pushf; pop\t%0\"  :  \"=r\" (flags));\n")
+
+edit("osfmk/i386/machine_routines.c",
+     "boolean_t\nml_early_set_interrupts_enabled(boolean_t enable)\n{\n\tif (enable == TRUE) {\n",
+     "boolean_t\nml_early_set_interrupts_enabled(boolean_t enable)\n{\n"
+     + MARK +
+     "\tif (linux64_hook)\n\t\treturn FALSE;\n\n"
+     "\tif (enable == TRUE) {\n")
+
+# hosted: always log the bootstrap steps (the tunable path does not reach kprintf here), so a stall shows which step it is in
+edit("osfmk/kern/startup.c",
+     "static inline void\nkernel_bootstrap_log(const char *message)\n{\n\tif ((startup_debug & STARTUP_DEBUG_VERBOSE) &&\n\t    startup_phase >= STARTUP_SUB_KPRINTF) {\n",
+     "extern unsigned long linux64_hook;\n" + MARK +
+     "static inline void\nkernel_bootstrap_log(const char *message)\n{\n\tif (linux64_hook || ((startup_debug & STARTUP_DEBUG_VERBOSE) &&\n\t    startup_phase >= STARTUP_SUB_KPRINTF)) {\n")
+edit("osfmk/kern/startup.c",
+     "static inline void\nkernel_bootstrap_thread_log(const char *message)\n{\n\tif ((startup_debug & STARTUP_DEBUG_VERBOSE) &&\n\t    startup_phase >= STARTUP_SUB_KPRINTF) {\n",
+     "static inline void\nkernel_bootstrap_thread_log(const char *message)\n{\n\tif (linux64_hook || ((startup_debug & STARTUP_DEBUG_VERBOSE) &&\n\t    startup_phase >= STARTUP_SUB_KPRINTF)) {\n")
+
+edit("osfmk/kern/startup.c",
+     "\t\tkprintf(\"kernel_bootstrap: %s\\n\", message);\n",
+     "\t\tif (linux64_hook) {\n\t\t\tprintf(\"kernel_bootstrap: %s\\n\", message);\n\t\t} else {\n\t\t\tkprintf(\"kernel_bootstrap: %s\\n\", message);\n\t\t}\n")
+edit("osfmk/kern/startup.c",
+     "\t\tkprintf(\"kernel_bootstrap_thread: %s\\n\", message);\n",
+     "\t\tif (linux64_hook) {\n\t\t\tprintf(\"kernel_bootstrap_thread: %s\\n\", message);\n\t\t} else {\n\t\t\tkprintf(\"kernel_bootstrap_thread: %s\\n\", message);\n\t\t}\n")
+
+# hosted: nothing in the platform matches hfs.kext (no IOMedia), so load the filesystem for the RAM-disk root ourselves before vfs_mountroot
+edit("bsd/kern/bsd_init.c",
+     "\t/* Mount the root file system. */\n\twhile (TRUE) {\n",
+     MARK + "\tif (linux64_hook) {\n"
+     "\t\textern OSReturn OSKextLoadKextWithIdentifier(const char *);\n"
+     "\t\tOSReturn kr = OSKextLoadKextWithIdentifier(\"com.apple.filesystems.hfs.kext\");\n"
+     "\t\tkprintf(\"linux64: load hfs.kext -> 0x%x\\n\", kr);\n"
+     "\t\tprintf(\"linux64: load hfs.kext -> 0x%x\\n\", kr);\n"
+     "\t}\n"
+     "\t/* Mount the root file system. */\n\twhile (TRUE) {\n")
+edit("bsd/kern/bsd_init.c",
+     "#include <sys/proc_internal.h>\n",
+     "#include <sys/proc_internal.h>\n" + MARK + "#include <linux64/linux64.h>\n#include <libkern/OSKextLib.h>\n")
+
+# diagnostic (hosted): which filesystems vfs_mountroot tries, and what each returns
+edit("bsd/vfs/vfs_subr.c",
+     "\t\tif (!error) {\n\t\t\tif (bdevvp_rootvp != rootvp) {\n",
+     MARK + "\t\tif (linux64_hook) {\n\t\t\tprintf(\"linux64: mountroot try %s -> %d\\n\", vfsp->vfc_name, error);\n\t\t}\n"
+     "\t\tif (!error) {\n\t\t\tif (bdevvp_rootvp != rootvp) {\n")
+edit("bsd/vfs/vfs_subr.c",
+     "\tfor (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {\n\t\tif (vfsp->vfc_mountroot == NULL\n",
+     MARK + "\tif (linux64_hook) {\n\t\tfor (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {\n"
+     "\t\t\tprintf(\"linux64: vfs %s mountroot %p flags 0x%x\\n\", vfsp->vfc_name, (void *)vfsp->vfc_mountroot, (unsigned)vfsp->vfc_vfsflags);\n"
+     "\t\t}\n\t}\n"
+     "\tfor (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {\n\t\tif (vfsp->vfc_mountroot == NULL\n")
+edit("bsd/vfs/kpi_vfs.c",
+     "\tdesccount = vfe->vfe_vopcnt;\n\tif ((desccount <= 0) || ((desccount > 8)) || (vfe->vfe_vfsops == (struct vfsops *)NULL)\n",
+     MARK + "\tif (linux64_hook) {\n\t\tprintf(\"linux64: vfs_fsadd(%s) vopcnt %d flags 0x%x\\n\", vfe->vfe_fsname, (int)vfe->vfe_vopcnt, (unsigned)vfe->vfe_flags);\n\t}\n"
+     "\tdesccount = vfe->vfe_vopcnt;\n\tif ((desccount <= 0) || ((desccount > 8)) || (vfe->vfe_vfsops == (struct vfsops *)NULL)\n")
+edit("bsd/vfs/kpi_vfs.c",
+     "\t/* Non-threadsafe filesystems are not supported */\n\tif ((vfe->vfe_flags &  (VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK)) == 0) {\n\t\treturn EINVAL;\n",
+     "\t/* Non-threadsafe filesystems are not supported */\n\tif ((vfe->vfe_flags &  (VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK)) == 0) {\n" + MARK + "\t\tprintf(\"linux64: vfs_fsadd: not threadsafe\\n\");\n\t\treturn EINVAL;\n")
+edit("bsd/vfs/kpi_vfs.c",
+     "#include <sys/vnode_internal.h>\n",
+     "#include <sys/vnode_internal.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("iokit/bsddev/IOKitBSDInit.cpp",
+     "kern_return_t\nIOKitBSDInit( void )\n",
+     MARK + "extern \"C\" void\nlinux64_rematch_bsd(void)\n{\n"
+     "\tIOService *prov = IOService::getResourceService();\n"
+     "\tOSObject *o = OSMetaClass::allocClassWithName(\"com_apple_filesystems_hfs\");\n"
+     "\tIOService *svc = OSDynamicCast(IOService, o);\n"
+     "\tprintf(\"linux64: direct-start hfs obj %p svc %p\\n\", (void *)o, (void *)svc);\n"
+     "\tif (svc) {\n"
+     "\t\tbool ok = svc->init() && svc->attach(prov) && svc->start(prov);\n"
+     "\t\tprintf(\"linux64: direct-start hfs -> %d\\n\", (int)ok);\n"
+     "\t} else if (o) {\n"
+     "\t\to->release();\n"
+     "\t}\n}\n\n"
+     "kern_return_t\nIOKitBSDInit( void )\n")
+edit("bsd/kern/bsd_init.c",
+     "\t\tprintf(\"linux64: load hfs.kext -> 0x%x\\n\", kr);\n",
+     "\t\tprintf(\"linux64: load hfs.kext -> 0x%x\\n\", kr);\n"
+     "\t\t{ extern void linux64_rematch_bsd(void); linux64_rematch_bsd(); printf(\"linux64: rematch done\\n\"); }\n")
+edit("bsd/vfs/vfs_subr.c",
+     "#include <sys/vnode_internal.h>\n",
+     "#include <sys/vnode_internal.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# --------------------------------------------------------------------- pmCPU.c
+edit("osfmk/i386/pmCPU.c",
+     "#include <i386/lapic.h>\n",
+     "#include <i386/lapic.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+edit("osfmk/i386/pmCPU.c",
+     "\tctime = mach_absolute_time();\n\tesdeadline = my_cpu->rtclock_timer.queue.earliest_soft_deadline;\n",
+     "\tctime = mach_absolute_time();\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tlinux64_count(LINUX64_CTR_MACHINE_IDLE);\n"
+     "\t\t{ static unsigned dtn; if (++dtn == 1500) linux64_x86_dump_threads(); }\n"
+     "\t\tuint64_t deadline = my_cpu->rtclock_timer.deadline;\n"
+     "\t\tuint64_t ns = deadline > ctime ? (deadline - ctime) / 1000ULL : 0;\n"
+     "\t\tif (linux64_call2(LINUX64_CALL_IDLE, ns,\n"
+     "\t\t    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]))\n"
+     "\t\t\treturn;\n"
+     "\t\tif (ns == 0) {\n"
+     "\t\t\tlinux64_ipi_pending[linux64_cpu_slot()] = 0;\n"
+     "\t\t\tlinux64_count(LINUX64_CTR_RTCLOCK);\n"
+     "\t\t\trtclock_intr(NULL);\n"
+     "\t\t}\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tesdeadline = my_cpu->rtclock_timer.queue.earliest_soft_deadline;\n")
+
+
+# diagnostic: dump every XNU thread's kernel stack once, after DUMP_AT idles (hosted only)
+edit("osfmk/i386/pmCPU.c",
+     "/*\n * Called when the CPU is idle.  It calls into the power management kext\n",
+     MARK +
+     "#include <kern/thread.h>\n#include <i386/thread.h>\n"
+     "extern vm_offset_t kernel_stack_size;\n"
+     "static void\nlinux64_x86_dump_threads(void)\n{\n"
+     "\tthread_t t;\n\tint n = 0;\n\n"
+     "\tqe_foreach_element(t, &threads, threads) {\n"
+     "\t\tif (n > 150) break;\n"
+     "\t\tvm_offset_t ks = t->kernel_stack;\n"
+     "\t\tuint64_t r[10] = { 0 };\n"
+     "\t\tint k = 0;\n"
+     "\t\tif (ks && (ks >> 48) == 0xffff && (ks & (kernel_stack_size - 1)) == 0) {\n"
+     "\t\t\tstruct x86_kernel_state *iks = STACK_IKS(ks);\n"
+     "\t\t\tuint64_t *fp = (uint64_t *)iks->k_rbp;\n"
+     "\t\t\tr[k++] = iks->k_rip;\n"
+     "\t\t\tfor (int i = 0; i < 9 && fp && (vm_offset_t)fp >= ks && (vm_offset_t)fp < ks + kernel_stack_size - 16; i++) {\n"
+     "\t\t\t\tr[k++] = fp[1];\n"
+     "\t\t\t\tif ((uint64_t *)fp[0] <= fp) break;\n"
+     "\t\t\t\tfp = (uint64_t *)fp[0];\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t\tprintf(\"DT %d st %x ev %lx : %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\\n\", n++, t->state, (unsigned long)t->wait_event,\n"
+     "\t\t    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);\n"
+     "\t}\n}\n\n"
+     "/*\n * Called when the CPU is idle.  It calls into the power management kext\n")
+
+# --------------------------------------------------------- rtclock.c (NULL-safe)
+edit("osfmk/i386/rtclock.c",
+     "\tuint64_t        rip;\n\tboolean_t       user_mode = FALSE;\n\n\tassert(get_preemption_level() > 0);\n\tassert(!ml_get_interrupts_enabled());\n\n\tif (is_saved_state64(tregs) == TRUE) {\n",
+     "\tuint64_t        rip;\n\tboolean_t       user_mode = FALSE;\n\n"
+     + MARK +
+     "\tif (linux64_hook && tregs == NULL) {\n"
+     "\t\ttimer_intr(FALSE, 0);\n"
+     "\t\treturn 0;\n"
+     "\t}\n\n"
+     "\tassert(get_preemption_level() > 0);\n\tassert(!ml_get_interrupts_enabled());\n\n\tif (is_saved_state64(tregs) == TRUE) {\n")
+edit("osfmk/i386/rtclock.c",
+     "#include <i386/rtclock_protos.h>\n",
+     "#include <i386/rtclock_protos.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# ---------------------------------------------------------------------- trap.c
+edit("osfmk/i386/trap.c",
+     "#include <i386/trap_internal.h>\n",
+     "#include <i386/trap_internal.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# hosted XNU runs with the hardware IF clear and keeps interrupt state in LINUX64_VINT: kernel_trap must use that state, or it skips vm_fault for
+# every kernel page fault after early boot ("intr" false) and panics on lazily populated kernel memory
+edit("osfmk/i386/trap.c",
+     "\tintr  = (saved_state->isf.rflags & EFL_IF) != 0;        /* state of ints at trap */\n",
+     "\tintr  = (saved_state->isf.rflags & EFL_IF) != 0;        /* state of ints at trap */\n" + MARK +
+     "\tif (linux64_hook) {\n\t\tintr = (LINUX64_VINT != 0);\n\t}\n")
+
+edit("osfmk/i386/trap.c",
+     "\treturn NULL;\n}\n\n/*\n * Trap from kernel mode.  Only page-fault errors are recoverable,\n",
+     "\treturn NULL;\n}\n\n" + MARK +
+     "/* LINUX64: forwarded #PF: resolve exactly like kernel_trap's T_PAGE_FAULT case. */\n"
+     "kern_return_t linux64_kernel_fault(uint64_t far, uint64_t code);\n"
+     "kern_return_t\n"
+     "linux64_kernel_fault(uint64_t far, uint64_t code)\n"
+     "{\n"
+     "\tvm_prot_t prot = VM_PROT_READ;\n"
+     "\tvm_map_t map = kernel_map;\n\n"
+     "\tif (code & T_PF_WRITE)\n\t\tprot |= VM_PROT_WRITE;\n"
+     "\tif (code & T_PF_EXECUTE)\n\t\tprot |= VM_PROT_EXECUTE;\n"
+     "\tif (!VM_KERNEL_ADDRESS(far)) {\n"
+     "\t\tthread_t thread = current_thread();\n"
+     "\t\tif (thread == THREAD_NULL || thread->map == VM_MAP_NULL || thread->map == kernel_map)\n"
+     "\t\t\treturn KERN_FAILURE;\n"
+     "\t\tmap = thread->map;\n"
+     "\t}\n"
+     "\treturn vm_fault(map, far, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);\n"
+     "}\n\n"
+     "/* LINUX64: the copyio recovery address for a fault vm_fault could not resolve. */\n"
+     "uint64_t linux64_kernel_fault_recover(uint64_t pc, uint64_t far, uint64_t code);\n"
+     "uint64_t\n"
+     "linux64_kernel_fault_recover(uint64_t pc, uint64_t far, uint64_t code)\n"
+     "{\n"
+     "\tstruct recovery const *rp;\n\n"
+     "\t(void)far; (void)code;\n"
+     "\trp = find_recovery_entry(pc);\n"
+     "\treturn rp == NULL ? 0 : (uint64_t)rp->recover_addr;\n"
+     "}\n\n"
+     "/*\n * Trap from kernel mode.  Only page-fault errors are recoverable,\n")
+
+# XNU owns its IDT: kernel_trap handles #PF natively. The helper remains available
+# for diagnostics but is not interposed into the native fault path.
+
+# ---------------------------------------------------- generic: console/kprintf
+edit("osfmk/console/serial_console.c",
+     "#include <console/serial_protos.h>\n",
+     "#include <console/serial_protos.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/console/serial_console.c",
+     "void\nconsole_write(char *str, int size)\n{\n\tif (disableConsoleOutput) {\n",
+     "void\nconsole_write(char *str, int size)\n{\n"
+     + MARK +
+     "\tif (linux64_hook && str && size > 0) {\n"
+     "\t\tlinux64_call2(LINUX64_CALL_CONSOLE_WRITE, (unsigned long)str, (unsigned long)size);\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tif (disableConsoleOutput) {\n")
+
+edit("osfmk/console/serial_general.c",
+     "#include <kern/spl.h>\n",
+     "#include <kern/spl.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/console/serial_general.c",
+     "/*\n *  This routine will start a thread that polls the serial port, listening for\n *  characters that have been typed.\n */\n",
+     MARK +
+     "/* LINUX64: hosted console input comes from the host, polled like a UART. */\n"
+     "static int\n"
+     "linux64_console_getc(void)\n"
+     "{\n"
+     "\tstatic char buf[64];\n\tstatic int n, i;\n\n"
+     "\tif (i < n)\n\t\treturn (unsigned char)buf[i++];\n"
+     "\tstruct linux64_buf_req q = { .buf = buf, .len = sizeof(buf), .result = 0 };\n"
+     "\tlinux64_call(LINUX64_CALL_CONSOLE_READ, &q);\n"
+     "\tn = q.result > 0 ? (int)q.result : 0;\n\ti = 0;\n"
+     "\treturn n ? (unsigned char)buf[i++] : -1;\n"
+     "}\n\n"
+     "/*\n *  This routine will start a thread that polls the serial port, listening for\n *  characters that have been typed.\n */\n")
+edit("osfmk/console/serial_general.c",
+     "\tif (!(serialmode & SERIALMODE_INPUT)) { /* Leave if we do not want a serial console */\n",
+     "\tif (!(serialmode & SERIALMODE_INPUT) && !linux64_hook) { /* Leave if we do not want a serial console */\n")
+edit("osfmk/console/serial_general.c",
+     "\twhile (1) {\n\t\tchr = _serial_getc(false); /* Get a character if there is one */\n",
+     "\twhile (1) {\n"
+     + MARK +
+     "\t\tchr = linux64_hook ? linux64_console_getc() : _serial_getc(false);\n")
+
+# --------------------------------------------------------- generic: printf path
+edit("osfmk/kern/printf.c",
+     "#include <debug.h>\n",
+     "#include <debug.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/kern/printf.c",
+     "vprintf_internal(const char *fmt, va_list ap_in, void *caller)\n{\n\tif (fmt) {\n",
+     "vprintf_internal(const char *fmt, va_list ap_in, void *caller)\n{\n"
+     + MARK +
+     "\tif (linux64_hook && fmt) {\n"
+     "\t\textern int vsnprintf(char *, size_t, const char *, va_list);\n"
+     "\t\tchar buf[256];\n\t\tva_list ap;\n"
+     "\t\tva_copy(ap, ap_in);\n\t\tvsnprintf(buf, sizeof(buf), fmt, ap);\n\t\tva_end(ap);\n"
+     "\t\tlinux64_call(LINUX64_CALL_KPRINTF, buf);\n\t\t(void)caller;\n\t\treturn 0;\n\t}\n"
+     "\tif (fmt) {\n")
+edit("pexpert/i386/pe_kprintf.c",
+     "#include <stdarg.h>\n",
+     "#include <stdarg.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# ------------------------------------------------------------ generic: assert
+edit("osfmk/kern/assert.h",
+     "#define assert(ex) \\\n\t(mach_assert_enabled_expr(ex) && !(ex) \\\n\t? (void)mach_assert_abort(#ex) : (void)0)\n",
+     MARK +
+     "#if defined(XNU_KERNEL_PRIVATE) && (defined(__arm64__) || defined(__x86_64__))\n"
+     "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+     "extern unsigned long linux64_hook;\n"
+     "extern void linux64_assert_report(const char *file, int line, const char *expr);\n"
+     "#ifdef __cplusplus\n}\n#endif\n"
+     "#define assert(ex) \\\n\t(mach_assert_enabled_expr(ex) && !(ex) \\\n"
+     "\t? (linux64_hook ? linux64_assert_report(__FILE_NAME__, __LINE__, #ex) \\\n"
+     "\t: (void)mach_assert_abort(#ex)) : (void)0)\n"
+     "#else\n"
+     "#define assert(ex) \\\n\t(mach_assert_enabled_expr(ex) && !(ex) \\\n\t? (void)mach_assert_abort(#ex) : (void)0)\n"
+     "#endif\n")
+
+# -------------------------------------------------------------- generic: panic
+edit("osfmk/kern/debug.c",
+     "#include <mach_assert.h>\n",
+     "#include <mach_assert.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/kern/debug.c",
+     "\tTRAP_DEBUGGER;\n\n\tret = CPUDEBUGGERRET;\n",
+     MARK +
+     "\t/* LINUX64: Linux does not deliver XNU's uncategorized trap, so call the\n"
+     "\t * stackshot handler directly (it needs no trap frame) and skip it. */\n"
+     "\tif (linux64_hook && db_op == DBOP_STACKSHOT) {\n"
+     "\t\thandle_debugger_trap(0, 0, 0, NULL);\n"
+     "\t\tgoto trapped;\n"
+     "\t}\n\n"
+     "\tTRAP_DEBUGGER;\n"
+     "trapped:\n\n\tret = CPUDEBUGGERRET;\n")
+edit("osfmk/kern/debug.c",
+     "#pragma clang diagnostic pop\n\n#if defined(__x86_64__) && (DEVELOPMENT || DEBUG)\n\tread_lbr();\n#endif\n",
+     "#pragma clang diagnostic pop\n\n" + MARK +
+     "#if defined(__arm64__) || defined(__x86_64__)\n"
+     "\tif (linux64_hook) {\n"
+     "\t\tstatic char linux64_panic_buf[512];\n"
+     "\t\tconst char *msg = panic_format_str;\n"
+     "\t\tif (panic_args != NULL && panic_format_str != NULL) {\n"
+     "\t\t\textern int vsnprintf(char *, size_t, const char *, va_list);\n"
+     "\t\t\tva_list ap;\n\t\t\tva_copy(ap, *panic_args);\n"
+     "\t\t\tvsnprintf(linux64_panic_buf, sizeof(linux64_panic_buf), panic_format_str, ap);\n"
+     "\t\t\tva_end(ap);\n\t\t\tmsg = linux64_panic_buf;\n\t\t}\n"
+     "\t\tlinux64_call2(LINUX64_CALL_PANIC, (unsigned long)msg, panic_caller);\n"
+     "\t}\n#endif\n\n"
+     "#if defined(__x86_64__) && (DEVELOPMENT || DEBUG)\n\tread_lbr();\n#endif\n")
+
+# ------------------------------------------------------------- generic: entropy
+edit("osfmk/prng/prng_random.c",
+     "#include <kern/locks.h>\n",
+     "#include <kern/locks.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/prng/prng_random.c",
+     "read_random(void * buffer, u_int numbytes)\n{\n\tprng_funcs.refresh(prng_ctx);\n",
+     "read_random(void * buffer, u_int numbytes)\n{\n"
+     + MARK +
+     "\tif (prng_funcs.generate == NULL && linux64_hook) {\n"
+     "\t\tlinux64_random(buffer, numbytes);\n\t\treturn;\n\t}\n"
+     "\tprng_funcs.refresh(prng_ctx);\n")
+
+edit("libkern/crypto/corecrypto_rand.c",
+     "#include <libkern/crypto/crypto_internal.h>\n",
+     "#include <libkern/crypto/crypto_internal.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("libkern/crypto/corecrypto_rand.c",
+     "int\ncc_rand_generate(void *out, size_t outlen)\n{\n\tstruct ccrng_state *rng_state = NULL;\n\tint error = -1;\n\n\tif (g_crypto_funcs) {\n",
+     "int\ncc_rand_generate(void *out, size_t outlen)\n{\n\tstruct ccrng_state *rng_state = NULL;\n\tint error = -1;\n\n"
+     + MARK +
+     "\tif (g_crypto_funcs == NULL && linux64_hook) {\n"
+     "\t\tlinux64_random(out, outlen);\n\t\treturn 0;\n\t}\n"
+     "\tif (g_crypto_funcs) {\n")
+edit("libkern/crypto/corecrypto_rand.c",
+     "crypto_random_generate(\n\tcrypto_random_ctx_t ctx,\n\tvoid *random,\n\tsize_t random_size)\n{\n\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n}\n",
+     "crypto_random_generate(\n\tcrypto_random_ctx_t ctx,\n\tvoid *random,\n\tsize_t random_size)\n{\n"
+     + MARK +
+     "\tif (g_crypto_funcs == NULL && linux64_hook) {\n"
+     "\t\tlinux64_random(random, random_size);\n\t\treturn;\n\t}\n"
+     "\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n}\n")
+
+# ------------------------------------------------------------ pe_bootargs.c
+# vstart calls pal_serial_init() (-> PE_parse_boot_argn) before PE_init_platform() sets PE_state.bootArgs. On hardware the
+# firmware's identity mapping makes the resulting read of address 8 harmless (it reads 0 = no boot-args); under the host's
+# page tables it faults, and with XNU's IDT but the host's GDT/TSS that is a triple fault. No boot-args yet means "".
+edit("pexpert/i386/pe_bootargs.c",
+     "char *\nPE_boot_args(\n\tvoid)\n{\n\treturn ((boot_args *)PE_state.bootArgs)->CommandLine;\n}",
+     "char *\nPE_boot_args(\n\tvoid)\n{\n"
+     + MARK +
+     "\tstatic char linux64_no_boot_args[1];\n"
+     "\tif (PE_state.bootArgs == NULL) {\n\t\treturn linux64_no_boot_args;\n\t}\n"
+     "\treturn ((boot_args *)PE_state.bootArgs)->CommandLine;\n}")
+
+# ------------------------------------------------------------ pe_serial.c
+# serial_init() probes MMIO/legacy/PCIe UARTs through ml_phys_write before the physmap exists (hardware reaches them through
+# the firmware's identity map; under the host's page tables that faults). A hosted XNU has no UART: console output goes to
+# the host through linux64_hook, so skip the probe.
+edit("pexpert/i386/pe_serial.c",
+     "#include <machine/machine_routines.h>\n",
+     "#include <machine/machine_routines.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("pexpert/i386/pe_serial.c",
+     "int\nserial_init( void )\n{\n\tunsigned new_uart_baud_rate = 0;\n",
+     "int\nserial_init( void )\n{\n\tunsigned new_uart_baud_rate = 0;\n\n"
+     + MARK +
+     "\tif (linux64_hook) {\n\t\treturn 0;\n\t}\n")
+
+# ------------------------------------------------------------------- cpuid.c
+# cpuid_set_cpufamily() only knows Intel family-6 models up to Comet Lake and panics "Unsupported CPU" on anything newer
+# (Alder Lake and later never ran macOS). A hosted XNU runs on whatever the host has: use the newest family it knows;
+# the feature bits it actually checks still come straight from cpuid.
+edit("osfmk/i386/cpuid.c",
+     "#include <i386/machine_routines.h>\n",
+     "#include <i386/machine_routines.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/cpuid.c",
+     "\t\t}\n\t\tbreak;\n\t}\n\n\tinfo_p->cpuid_cpufamily = cpufamily;\n",
+     "\t\t}\n\t\tbreak;\n\t}\n\n"
+     + MARK +
+     "\tif (cpufamily == CPUFAMILY_UNKNOWN && linux64_hook && info_p->cpuid_family == 6) {\n"
+     "\t\tcpufamily = CPUFAMILY_INTEL_COMETLAKE;\n\t}\n"
+     "\tinfo_p->cpuid_cpufamily = cpufamily;\n")
+
+# ----------------------------------------------- host kernel mappings in XNU's page tables
+# XNU builds its own PML4 in Idle_PTs_init() and loads it; the host (Linux) module text/data, the world save area and Linux's
+# direct map are then unmapped, so the first call to linux64_hook faults (stale global TLB entries hid it for a while).
+# xnu.ko publishes a page with a copy of Linux's PML4 (page 0) and of the PDPT under its PML4[511] (page 1) in
+# linux64_hostmap; graft Linux's kernel-half PML4 slots that XNU left empty and the top two PDPT entries of slot 511 (Linux's
+# kernel text and module area) before the CR3 load.
+edit("osfmk/i386/i386_init.c",
+     "uintptr_t               linux64_slide;\n",
+     "uintptr_t               linux64_slide;\n" + MARK +
+     "uintptr_t               linux64_hostmap;\t/* VA of 2 pages: Linux's PML4, then Linux's PDPT under PML4[511] */\n")
+edit("osfmk/i386/i386_init.c",
+     "\tidt64_remap();\n\n\tpostcode(VSTART_SET_CR3);\n",
+     "\tidt64_remap();\n\n" + MARK +
+     "\tif (linux64_hostmap) {\n"
+     "\t\tpml4_entry_t const *hp = (pml4_entry_t const *)linux64_hostmap;\n"
+     "\t\tpdpt_entry_t const *hd = (pdpt_entry_t const *)(linux64_hostmap + PAGE_SIZE);\n"
+     "\t\tfor (int i = 256; i < KERNEL_PML4_INDEX; i++) {\n"
+     "\t\t\tif (hp[i] && !IdlePML4[i]) {\n\t\t\t\tIdlePML4[i] = hp[i];\n\t\t\t}\n"
+     "\t\t}\n"
+     "\t\tIdlePDPT[510] = hd[510];\t/* Linux kernel text */\n"
+     "\t\tIdlePDPT[511] = hd[511];\t/* Linux module area */\n"
+     "\t}\n\n\tpostcode(VSTART_SET_CR3);\n")
+
+# ------------------------------------------------------------------- tsc.c
+# tsc_init() derives the TSC frequency from CPUID leaf 0x15 (zero in a VM, and not meaningful for a hosted kernel) or the
+# FLEX_RATIO MSRs. The host already knows the TSC frequency and publishes it in /efi/platform: use it, as the VMM branch does.
+edit("osfmk/i386/tsc.c",
+     "#include <i386/cpuid.h>\n",
+     "#include <i386/cpuid.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/tsc.c",
+     "\tboolean_t       N_by_2_bus_ratio = FALSE;\n\n\tif (cpuid_vmm_present()) {\n",
+     "\tboolean_t       N_by_2_bus_ratio = FALSE;\n\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tuint64_t tf = EFI_get_frequency(\"TSCFrequency\"), bf = EFI_get_frequency(\"FSBFrequency\");\n"
+     "\t\tif (tf && bf) {\n"
+     "\t\t\tbusFreq = bf;\n"
+     "\t\t\tbusFCvtt2n = ((1 * Giga) << 32) / busFreq;\n"
+     "\t\t\tbusFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;\n"
+     "\t\t\ttscFreq = tf;\n"
+     "\t\t\ttscFCvtt2n = ((1 * Giga) << 32) / tscFreq;\n"
+     "\t\t\ttscFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;\n"
+     "\t\t\ttscGranularity = tscFreq / busFreq;\n"
+     "\t\t\tbus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);\n"
+     "\t\t\treturn;\n"
+     "\t\t}\n"
+     "\t}\n\n"
+     "\tif (cpuid_vmm_present()) {\n")
+
+# ------------------------------------------------------------------- acpi.c
+# A hosted XNU gets no EFI system table (the host owns firmware/ACPI), so the RSDP search in efi_get_cfgtbl_by_guid() walks
+# garbage; 0 would read as "uninitialized" to the percpu code, so report one CPU.
+edit("osfmk/i386/acpi.c",
+     "#include <i386/pmap.h>\n",
+     "#include <i386/pmap.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/acpi.c",
+     "\tuint64_t rsdp_physaddr;\n\n\trsdp_physaddr = efi_get_rsdp_physaddr();\n\tif (__improbable(rsdp_physaddr == 0)) {\n\t\tDBG(\"acpi_count_enabled_logical_processors:",
+     "\tuint64_t rsdp_physaddr;\n\n" + MARK + "\tif (linux64_hook) {\n\t\treturn 1;\t/* one CPU until the host exposes more */\n\t}\n\n\trsdp_physaddr = efi_get_rsdp_physaddr();\n\tif (__improbable(rsdp_physaddr == 0)) {\n\t\tDBG(\"acpi_count_enabled_logical_processors:")
+
+# ------------------------------------------------------------------- kalloc.c
+# A hosted kernel is a bare Mach-O (no kernelcache), which PE_get_primary_kc_format() reports as Dynamic; kalloc_type_view_parse()
+# panics on that. With no prelinked kexts the only __kalloc_type section is XNU's own, exactly the Static case.
+edit("osfmk/kern/kalloc.c",
+     "\tif (kc_format == KCFormatStatic) {\n\t\t/*\n\t\t * If kc is static or KCGEN",
+     "\tif (kc_format == KCFormatStatic || (linux64_hook && kc_format == KCFormatDynamic)) {\n\t\t/*\n\t\t * If kc is static or KCGEN")
+edit("osfmk/kern/kalloc.c",
+     "#include <kern/kalloc.h>\n",
+     "#include <kern/kalloc.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+
+# The compiler that builds the hosted kernel has no typed-allocation signature support, so every fixed kalloc_type view is
+# classified KT_DATA_ONLY and goes to the data heap: the list of views that need type zones is legitimately empty.
+edit("osfmk/kern/kalloc.c",
+     "\t * Final update\n\t */\n\tassert(c_idx == p_idx);\n",
+     "\t * Final update\n\t */\n" + MARK + "\tif (count == 0) {\n\t\t*kt_skip_list = 0;\n\t\treturn ++kt_skip_list;\n\t}\n\tassert(c_idx == p_idx);\n")
+
+edit("osfmk/kern/kalloc.c",
+     "\t/*\n\t * Apply policy to determine how many zones to create for each size\n\t * class.\n\t */\n\tkalloc_type_apply_policy(kt_freq_list, kt_freq_list_total,\n\t    kt_zones_sig, kt_zones_type, kt_fixed_zones);\n",
+     MARK + "\tif (kt_count == 0) {\n\t\treturn;\t/* no type zones to create (see create_iterators_fixed) */\n\t}\n"
+     "\t/*\n\t * Apply policy to determine how many zones to create for each size\n\t * class.\n\t */\n\tkalloc_type_apply_policy(kt_freq_list, kt_freq_list_total,\n\t    kt_zones_sig, kt_zones_type, kt_fixed_zones);\n")
+
+edit("osfmk/kern/kalloc.c",
+     "\tkt_count = kalloc_type_view_parse(KTV_VAR);\n\tassert(kt_count < UINT32_MAX);\n",
+     "\tkt_count = kalloc_type_view_parse(KTV_VAR);\n\tassert(kt_count < UINT32_MAX);\n" + MARK + "\tif (kt_count == 0) {\n\t\treturn;\n\t}\n")
+
+# ------------------------------------------------------------------- corecrypto_rand.c
+# No corecrypto kext in a bare hosted kernel: every crypto_random_* entry point needs the host-backed fallback, not just generate.
+edit("libkern/crypto/corecrypto_rand.c",
+     "\tuint64_t *random)\n{\n\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n}",
+     "\tuint64_t *random)\n{\n" + MARK +
+     "\tif (g_crypto_funcs == NULL && linux64_hook) {\n"
+     "\t\tuint64_t v, limit;\n"
+     "\t\tif (bound <= 1) {\n\t\t\t*random = 0;\n\t\t\treturn;\n\t\t}\n"
+     "\t\tlimit = (0 - bound) % bound;\t/* reject the biased low range */\n"
+     "\t\tdo {\n\t\t\tlinux64_random(&v, sizeof(v));\n\t\t} while (v < limit);\n"
+     "\t\t*random = v % bound;\n\t\treturn;\n\t}\n"
+     "\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n}")
+edit("libkern/crypto/corecrypto_rand.c",
+     "{\n\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n}",
+     "{\n" + MARK + "\tif (g_crypto_funcs == NULL && linux64_hook) {\n\t\treturn 64;\n\t}\n\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n}")
+edit("libkern/crypto/corecrypto_rand.c",
+     "{\n\tg_crypto_funcs->random_kmem_init_fn(ctx);",
+     "{\n" + MARK + "\tif (g_crypto_funcs == NULL && linux64_hook) {\n\t\treturn;\n\t}\n\tg_crypto_funcs->random_kmem_init_fn(ctx);")
+
+# ------------------------------------------------------------------- IOKit platform expert
+# On a Mac the platform expert (AppleACPIPlatformExpert) is a kext in the kernelcache; a bare hosted kernel has only
+# IOPanicPlatform, which panics. A minimal in-kernel expert with a higher probe score takes the platform device instead.
+edit("iokit/Kernel/IOPlatformExpert.cpp",
+     "class IOPanicPlatform : IOPlatformExpert {\n",
+     MARK +
+     "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n};\n\n"
+     "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n"
+     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tregisterService();\n\treturn true;\n}\n\n"
+     "class IOPanicPlatform : IOPlatformExpert {\n")
+edit("iokit/KernelConfigTables.cpp",
+     "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
+     "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOLinux64Platform;\"\n    \"     'IOProviderClass' = IOPlatformExpertDevice;\"\n    \"     'IOProbeScore'    = 1000:32;\"\n    \"   },\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"")
+
+# ------------------------------------------------------------------- lapic_native.c
+# A hosted XNU must never touch the real APIC: Linux owns it (timer vector, LVTs, x2APIC mode, IPIs). XNU's timers and IPIs reach the
+# host through LINUX64_CALL_IDLE / LINUX64_CALL_IPI instead. So: (1) every MSR access in this file is shadowed (reads 0, writes
+# dropped) when hosted; (2) the register layer is a no-op table; (3) lapic_init/lapic_configure/lapic_reinit return early with just
+# enough state (APIC id 0, cpu map) for the rest of the kernel.
+edit("osfmk/i386/lapic_native.c",
+     "#include <i386/machine_check.h>\n",
+     "#include <i386/machine_check.h>\n" + MARK +
+     "#include <linux64/linux64.h>\n"
+     "static uint64_t lapic_h_deadline;\t/* hosted: the TSC-deadline MSR is a variable (config reads it back until non-zero) */\n"
+     "static inline uint64_t lapic_h_rdmsr64(uint32_t m) { return linux64_hook ? (m == 0x6e0 ? lapic_h_deadline : 0) : rdmsr64(m); }\n"
+     "static inline void lapic_h_wrmsr64(uint32_t m, uint64_t v) { if (!linux64_hook) { wrmsr64(m, v); } else if (m == 0x6e0) { lapic_h_deadline = v; } }\n"
+     "#undef rdmsr\n#undef wrmsr\n#define rdmsr64 lapic_h_rdmsr64\n#define wrmsr64 lapic_h_wrmsr64\n"
+     "#define rdmsr(m, l, h) do { uint64_t _v = lapic_h_rdmsr64(m); (l) = (uint32_t)_v; (h) = (uint32_t)(_v >> 32); } while (0)\n"
+     "#define wrmsr(m, l, h) lapic_h_wrmsr64((m), ((uint64_t)(h) << 32) | (uint32_t)(l))\n")
+edit("osfmk/i386/lapic_native.c",
+     "void\nlapic_init(void)\n{\n\tuint32_t        lo;\n\tuint32_t        hi;\n\tboolean_t       is_boot_processor;\n\tboolean_t       is_lapic_enabled;\n",
+     MARK +
+     "static void lapic_h_init(void) {}\n"
+     "static uint32_t lapic_h_read(lapic_register_t r) { (void)r; return 0; }\n"
+     "static void lapic_h_write(lapic_register_t r, uint32_t v) { (void)r; (void)v; }\n"
+     "static uint64_t lapic_h_read_icr(void) { return 0; }\n"
+     "static void lapic_h_write_icr(uint32_t d, uint32_t c) { (void)d; (void)c; }\n"
+     "static lapic_ops_table_t lapic_hosted_ops = { lapic_h_init, lapic_h_read, lapic_h_write, lapic_h_read_icr, lapic_h_write_icr };\n\n"
+     "void\nlapic_init(void)\n{\n\tuint32_t        lo;\n\tuint32_t        hi;\n\tboolean_t       is_boot_processor;\n\tboolean_t       is_lapic_enabled;\n\n"
+     "\tif (linux64_hook) {\n\t\tlapic_ops = &lapic_hosted_ops;\n\t\tlapic_cpu_map_init();\n\t\tlapic_cpu_map(0, 0);\n\t\tcurrent_cpu_datap()->cpu_phys_number = 0;\n\t\treturn;\n\t}\n")
+edit("osfmk/i386/lapic_native.c",
+     "void\nlapic_configure(bool for_wake)\n{\n\tint     value;\n",
+     "void\nlapic_configure(bool for_wake)\n{\n\tint     value;\n\n" + MARK + "\tif (linux64_hook) {\n\t\treturn;\n\t}\n")
+edit("osfmk/i386/lapic_native.c",
+     "lapic_reinit(bool for_wake)\n{\n\tuint32_t        lo;\n\tuint32_t        hi;\n\tboolean_t       is_boot_processor;\n\tboolean_t       is_lapic_enabled;\n\tboolean_t       is_local_x2apic;\n",
+     "lapic_reinit(bool for_wake)\n{\n\tuint32_t        lo;\n\tuint32_t        hi;\n\tboolean_t       is_boot_processor;\n\tboolean_t       is_lapic_enabled;\n\tboolean_t       is_local_x2apic;\n\n" + MARK + "\tif (linux64_hook) {\n\t\treturn;\n\t}\n")
+
+# ------------------------------------------------------------------- proc_reg.h
+# A hosted XNU shares the CPU with Linux: XNU's writes to LSTAR/STAR/FMASK/SYSENTER_*, EFER, PAT, the MTRRs, DEBUGCTL, the perf
+# counters and the feature controls would break Linux's syscall entry and memory typing after the first upcall. Only the segment base
+# MSRs pass (the world switch already swaps them); everything else is dropped. XNU's own user-mode entry will need these per world
+# later (swap in the world switch), not by letting XNU write them.
+edit("osfmk/i386/proc_reg.h",
+     "#define wrmsr(msr, lo, hi) \\\n\t__asm__ volatile(\"wrmsr\" : : \"c\" (msr), \"a\" (lo), \"d\" (hi))\n",
+     MARK + "extern unsigned long linux64_hook;\n"
+     "static inline int\nlinux64_msr_write_ok(uint32_t msr)\n{\n\treturn !linux64_hook || msr == 0xc0000100 || msr == 0xc0000101 || msr == 0xc0000102;\n}\n\n"
+     "#define wrmsr(msr, lo, hi) \\\n\tdo { \\\n\t\tif (linux64_msr_write_ok(msr)) { \\\n\t\t\t__asm__ volatile(\"wrmsr\" : : \"c\" (msr), \"a\" (lo), \"d\" (hi)); \\\n\t\t} \\\n\t} while (0)\n")
+
+print("x86 LINUX64 machine layer applied")
