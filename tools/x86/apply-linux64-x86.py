@@ -635,6 +635,119 @@ edit("osfmk/i386/AT386/model_dep.c",
      "\t}\n"
      "\twhile (1) {\n")
 
+# ------------------------------------------------------------ systemcalls.c: hosted syscall trace (boot-arg l64trace=N)
+# Diagnostic: log the first N BSD system calls (number, first three arguments, error, return value). Off unless the boot-arg is set.
+edit("bsd/dev/i386/systemcalls.c",
+     "\terror = (*(callp->sy_call))((void *) p, vt, &(uthread->uu_rval[0]));\n\tAUDIT_SYSCALL_EXIT(code, p, uthread, error);\n",
+     "\terror = (*(callp->sy_call))((void *) p, vt, &(uthread->uu_rval[0]));\n\tAUDIT_SYSCALL_EXIT(code, p, uthread, error);\n" + MARK +
+     "\t{\n\t\textern unsigned long linux64_hook;\n\t\tstatic int l64trace = -1;\n"
+     "\t\tif (linux64_hook) {\n"
+     "\t\t\tif (l64trace < 0 && !PE_parse_boot_argn(\"l64trace\", &l64trace, sizeof(l64trace))) {\n\t\t\t\tl64trace = 0;\n\t\t\t}\n"
+     "\t\t\tif (l64trace > 0) {\n"
+     "\t\t\t\tl64trace--;\n"
+     "\t\t\t\tuint64_t *a = (uint64_t *)vt;\n"
+     "\t\t\t\tchar l64s[256] = \"\";\n\t\t\t\tsize_t l64n = 0;\n"
+     "\t\t\t\tif (a && (code == 5 || code == 33 || code == 338 || code == 340 || code == 59 || code == 136 || code == 167)) {\n"
+     "\t\t\t\t\t(void)copyinstr((user_addr_t)a[0], l64s, sizeof(l64s), &l64n);\n"
+     "\t\t\t\t} else if (a && code == 463) {\n"
+     "\t\t\t\t\t(void)copyinstr((user_addr_t)a[1], l64s, sizeof(l64s), &l64n);\n"
+     "\t\t\t\t} else if (a && code == 202) {\n"
+     "\t\t\t\t\tint nm[4] = { 0 };\n"
+     "\t\t\t\t\t(void)copyin((user_addr_t)a[0], nm, sizeof(nm));\n"
+     "\t\t\t\t\tsnprintf(l64s, sizeof(l64s), \"mib %d.%d.%d.%d\", nm[0], nm[1], nm[2], nm[3]);\n"
+     "\t\t\t\t\tif (nm[0] == 0 && nm[1] == 3) {\n\t\t\t\t\t\tsize_t l64o = strlen(l64s);\n\t\t\t\t\t\tl64s[l64o++] = ' ';\n"
+     "\t\t\t\t\t\t(void)copyinstr((user_addr_t)a[4], l64s + l64o, sizeof(l64s) - l64o, &l64n);\n\t\t\t\t\t}\n"
+     "\t\t\t\t\tif (nm[0] >= 100 && a[4] && a[5]) {\n"
+     "\t\t\t\t\t\tuint8_t l64b[40];\n\t\t\t\t\t\tsize_t l64m = a[5] < sizeof(l64b) ? a[5] : sizeof(l64b), l64o = strlen(l64s);\n"
+     "\t\t\t\t\t\tif (copyin((user_addr_t)a[4], l64b, l64m) == 0) {\n"
+     "\t\t\t\t\t\t\tfor (size_t l64i = 0; l64i < l64m && l64o + 3 < sizeof(l64s); l64i++, l64o += 2) {\n"
+     "\t\t\t\t\t\t\t\tsnprintf(l64s + l64o, sizeof(l64s) - l64o, \"%02x\", l64b[l64i]);\n"
+     "\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n"
+     "\t\t\t\t\tif (nm[0] >= 100 && a[2] && a[3] && error == 0) {\n"
+     "\t\t\t\t\t\tuint8_t l64b[48];\n\t\t\t\t\t\tsize_t l64ol = 0, l64o = strlen(l64s);\n"
+     "\t\t\t\t\t\t(void)copyin((user_addr_t)a[3], &l64ol, sizeof(l64ol));\n"
+     "\t\t\t\t\t\tsize_t l64m = l64ol < sizeof(l64b) ? l64ol : sizeof(l64b);\n"
+     "\t\t\t\t\t\tl64o += snprintf(l64s + l64o, sizeof(l64s) - l64o, \" old[%lu]=\", (unsigned long)l64ol);\n"
+     "\t\t\t\t\t\tif (copyin((user_addr_t)a[2], l64b, l64m) == 0) {\n"
+     "\t\t\t\t\t\t\tfor (size_t l64i = 0; l64i < l64m && l64o + 3 < sizeof(l64s); l64i++, l64o += 2) {\n"
+     "\t\t\t\t\t\t\t\tsnprintf(l64s + l64o, sizeof(l64s) - l64o, \"%02x\", l64b[l64i]);\n"
+     "\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n"
+     "\t\t\t\t} else if (a && (code == 4 || code == 397) && a[2]) {\n"
+     "\t\t\t\t\tsize_t l64c = a[2] < sizeof(l64s) - 1 ? a[2] : sizeof(l64s) - 1;\n"
+     "\t\t\t\t\t(void)copyin((user_addr_t)a[1], l64s, l64c);\n\t\t\t\t\tl64s[l64c] = 0;\n"
+     "\t\t\t\t\tfor (size_t l64i = 0; l64i < l64c; l64i++) {\n\t\t\t\t\t\tif (l64s[l64i] == '\\n' || l64s[l64i] == '\\r') {\n\t\t\t\t\t\t\tl64s[l64i] = '|';\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n"
+     "\t\t\t\t} else if (a && code == 274) {\n"
+     "\t\t\t\t\t(void)copyinstr((user_addr_t)a[0], l64s, sizeof(l64s), &l64n);\n"
+     "\t\t\t\t}\n"
+     "\t\t\t\tl64s[sizeof(l64s) - 1] = 0;\n"
+     "\t\t\t\tprintf(\"l64sc pid %d sc %u (%llx %llx %llx) '%s' -> err %d rv %llx\\n\", proc_pid(p), code,\n"
+     "\t\t\t\t    a ? a[0] : 0, a ? a[1] : 0, a ? a[2] : 0, l64s, error, (unsigned long long)uthread->uu_rval[0]);\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t}\n")
+
+# diagnostic (hosted): user exceptions (where a user process crashed)
+edit("osfmk/i386/trap.c",
+     "\t\t * ASTs processed in locore\n\t\t */\n\t\ti386_exception(exc, code, subcode);\n",
+     "\t\t * ASTs processed in locore\n\t\t */\n" + MARK +
+     "\t\t{\n\t\t\textern unsigned long linux64_hook;\n"
+     "\t\t\tif (linux64_hook && is_saved_state64(saved_state)) {\n"
+     "\t\t\t\tx86_saved_state64_t *l64r = saved_state64(saved_state);\n"
+     "\t\t\t\tprintf(\"l64 user exc %d pid %d trap %d err %x rip %llx cr2 %llx rsp %llx code %llx sub %llx\\n\", exc,\n"
+     "\t\t\t\t    (int)task_pid(current_task()), type, err, (unsigned long long)rip, (unsigned long long)vaddr,\n"
+     "\t\t\t\t    (unsigned long long)l64r->isf.rsp, (unsigned long long)code, (unsigned long long)subcode);\n"
+     "\t\t\t\tprintf(\"l64 user regs rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx r12 %llx r13 %llx r14 %llx r15 %llx\\n\",\n"
+     "\t\t\t\t    l64r->rax, l64r->rbx, l64r->rcx, l64r->rdx, l64r->rsi, l64r->rdi, l64r->rbp, l64r->r12, l64r->r13, l64r->r14, l64r->r15);\n"
+     "\t\t\t}\n\t\t}\n"
+     "\t\ti386_exception(exc, code, subcode);\n")
+
+# diagnostic (hosted): Mach trap trace (boot-arg l64mtrace=N): trap number, first two arguments, return value
+edit("osfmk/i386/bsd_i386.c",
+     "\tretval = mach_call((void *)&args);\n\nskip_machcall:\n",
+     "\tretval = mach_call((void *)&args);\n" + MARK +
+     "\t{\n\t\textern unsigned long linux64_hook;\n\t\tstatic int l64mtrace = -1;\n"
+     "\t\tif (linux64_hook) {\n"
+     "\t\t\tif (l64mtrace < 0 && !PE_parse_boot_argn(\"l64mtrace\", &l64mtrace, sizeof(l64mtrace))) {\n\t\t\t\tl64mtrace = 0;\n\t\t\t}\n"
+     "\t\t\tif (l64mtrace > 0) {\n\t\t\t\tl64mtrace--;\n"
+     "\t\t\t\tprintf(\"l64mt pid %d trap %d (%llx %llx) -> %llx\\n\", (int)task_pid(current_task()), call_number,\n"
+     "\t\t\t\t    (unsigned long long)args.arg1, (unsigned long long)args.arg2, (unsigned long long)retval);\n"
+     "\t\t\t}\n\t\t}\n\t}\n"
+     "\nskip_machcall:\n")
+
+# diagnostic (hosted): report character-device opens that fail (/dev/null returned EIO to launchd)
+edit("bsd/miscfs/specfs/spec_vnops.c",
+     "\t\terror = (*cdevsw[maj].d_open)(dev, ap->a_mode, S_IFCHR, p);\n\n\t\tif (error == 0) {\n\t\t\tvp->v_specinfo->si_opencount++;\n\t\t}\n",
+     "\t\terror = (*cdevsw[maj].d_open)(dev, ap->a_mode, S_IFCHR, p);\n" + MARK +
+     "\t\t{\n\t\t\textern unsigned long linux64_hook;\n"
+     "\t\t\tif (linux64_hook && error) {\n"
+     "\t\t\t\tprintf(\"l64 spec_open chr maj %d min %d d_open %p -> %d\\n\", maj, minor(dev), (void *)cdevsw[maj].d_open, error);\n"
+     "\t\t\t}\n\t\t}\n"
+     "\n\t\tif (error == 0) {\n\t\t\tvp->v_specinfo->si_opencount++;\n\t\t}\n")
+
+# diagnostic (hosted): which step of vn_open_auth() fails
+edit("bsd/vfs/vfs_vnops.c",
+     "\t\t\terror = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);\n\t\t\tif (error) {\n\t\t\t\tgoto bad;\n",
+     "\t\t\terror = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);\n\t\t\tif (error) {\n" + MARK +
+     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook) printf(\"l64 vn_open: authorize_open_existing -> %d\\n\", error); }\n"
+     "\t\t\t\tgoto bad;\n")
+edit("bsd/vfs/vfs_vnops.c",
+     "\t\t\tif (error) {\n\t\t\t\tgoto bad;\n\t\t\t}\n\t\t}\n\t\tneed_vnop_open = FALSE;\n",
+     "\t\t\tif (error) {\n" + MARK +
+     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook) printf(\"l64 vn_open: VNOP_OPEN -> %d\\n\", error); }\n"
+     "\t\t\t\tgoto bad;\n\t\t\t}\n\t\t}\n\t\tneed_vnop_open = FALSE;\n")
+edit("bsd/vfs/vfs_vnops.c",
+     "\t\tdo {\n\t\t\tif ((error = namei(ndp))) {\n\t\t\t\tgoto out;\n\t\t\t}\n\t\t\tvp = ndp->ni_vp;\n",
+     "\t\tdo {\n\t\t\tif ((error = namei(ndp))) {\n" + MARK +
+     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook && error != ENOENT) printf(\"l64 vn_open: namei -> %d\\n\", error); }\n"
+     "\t\t\t\tgoto out;\n\t\t\t}\n\t\t\tvp = ndp->ni_vp;\n")
+
+# diagnostic (hosted): name the MAC policy and hook behind an EIO
+edit("security/mac_internal.h",
+     "\t            int __step_err = mpc->mpc_ops->mpo_ ## check (args); \\\n\t            MAC_CHECK_RSLT(check, mpc);                          \\\n",
+     "\t            int __step_err = mpc->mpc_ops->mpo_ ## check (args); \\\n"
+     "\t            if (__step_err == EIO) { extern unsigned long linux64_hook; if (linux64_hook) printf(\"l64 MAC %s %s -> EIO\\n\", mpc->mpc_name, #check); } \\\n"
+     "\t            MAC_CHECK_RSLT(check, mpc);                          \\\n")
+
 # ---------------------------------------------------------- TrustCache/Types.h (ABI drift vs the Tahoe kexts)
 # Tahoe's AMFI (built against a newer libTrustCache) walks FOUR trust-cache lists in queryRuntime(): rt->staticTCHead,
 # rt->engineeringTCHead, mutableRT->[0] and mutableRT->[1]. Our 12377.121 TrustCacheMutableRuntime_t has one head, so the
@@ -736,8 +849,8 @@ edit("libkern/crypto/corecrypto_rand.c",
 edit("iokit/Kernel/IOPlatformExpert.cpp",
      "class IOPanicPlatform : IOPlatformExpert {\n",
      MARK +
-     "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n};\n\n"
-     "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n"
+     "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
+     "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
      "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tregisterService();\n\treturn true;\n}\n\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",

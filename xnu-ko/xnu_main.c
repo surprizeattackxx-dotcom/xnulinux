@@ -175,6 +175,14 @@ static char *ramdisk;
 /* Extra XNU boot arguments, appended to the built-in command line */
 static char *bootargs;
 module_param(bootargs, charp, 0444);
+/*
+ * x86: the SIP (csr) configuration handed to XNU in boot_args (kBootArgsFlagCSRActiveConfig). 0 enforces everything; with the
+ * root on a bare BSD memory disk Sandbox's rootless check finds no IOKit entry for the root device and fails every device
+ * open (launchd's /dev/null) with EIO. 0x843 = ALLOW_UNTRUSTED_KEXTS | ALLOW_UNRESTRICTED_FS | ALLOW_UNAUTHENTICATED_ROOT |
+ * bit 11, the value the OpenCore/QEMU Tahoe prototype booted with.
+ */
+static unsigned int csr_config = 0x843;
+module_param(csr_config, uint, 0444);
 module_param(ramdisk, charp, 0444);
 static const void *rd_data; static unsigned long rd_size; static void *rd_blob;
 /* The static trust cache a bootloader passes (raw trust cache module, e.g. the payload of the OS's StaticTrustCache.img4) */
@@ -311,7 +319,11 @@ static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
 		xnu_W.host_stack_top = ((u64_t)(unsigned long)hs + 16384) & ~15ULL;
 	}
 	xnu_W.xnu_cr3 = x86_bs_pml4.pa;				/* the world switch loads this for the first entry */
-	xnu_W.xnu_cr4 = __read_cr4();
+	/*
+	 * Linux runs with CR4.UMIP; a Mac never does, and macOS userspace executes SIDT to read its CPU number (libmalloc
+	 * rack_get_thread_index), which faults #GP under UMIP and kills launchd. XNU's world runs without it.
+	 */
+	xnu_W.xnu_cr4 = __read_cr4() & ~X86_CR4_UMIP;
 	logkv("xnu: x86 bootstrap CR3", x86_bs_pml4.pa);
 	return 0;
 }
@@ -1469,6 +1481,7 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 	ba->Version = 2;			/* kBootArgsVersion */
 	ba->efiMode = 64;			/* kBootArgsEfiMode64 */
 	ba->flags = 1 << 3;			/* kBootArgsFlagCSRActiveConfig */
+	ba->csrActiveConfig = csr_config;
 	x_memcpy(ba->CommandLine, cmdline, x_strlen(cmdline) + 1);
 	{
 		const char *pg = vm16k ? cmdline_16k : cmdline_4k;
@@ -1509,8 +1522,11 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		fki_random(x86_seed, sizeof(x86_seed));
 		u64_t off_rd = (off_dt + 0x10000 + 0xfff) & ~0xfffULL;	/* the root RAM disk follows the device tree (page aligned) */
 
-		adt_node(&a, 2, rd_size ? 1 : 0);		/* /chosen */
+		adt_node(&a, 3 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
+		/* kern.bootuuid (IOGetBootUUID) reads /chosen boot-uuid, as a bootloader passes it; libignition gives up without it */
+		adt_prop_str(&a, "boot-uuid", boot_uuid ? boot_uuid : "368C57E1-2C56-4EE3-8238-AA5CA2E8187D");
+		if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
 		if (rd_size) {
 			u64_t rdp[2] = { phys + off_rd, rd_size };

@@ -14,6 +14,7 @@ fi
 K=$T/root/System/Library/KernelCollections/BootKernelExtensions.kc
 N=xnu12377/BUILD/obj/RELEASE_X86_64/kernel.kc.unstripped
 /home/deck/xnulinux-build/kcbuild.sh $K $N --stage 4 --cache $T/scan-v2.pickle --out $T/kc_real.kc > $T/kcbuild.log 2>&1 || { echo 'KCBUILD FAILED'; tail -5 $T/kcbuild.log; exit 1; }
+python3 -I "/home/deck/Documents/Default Project/xnulinux/tools/x86/kcpatch.py" $T/kc_real.kc || { echo KCPATCH FAILED; exit 1; }
 echo "KC built: $(stat -c %s $T/kc_real.kc) bytes"
 cd vmtest
 KFILE=$T/kc_real.kc KC=0 WAIT=${WAIT:-45} LINES_MAX=3 ./iter.sh > iter.out 2>&1

@@ -825,3 +825,18 @@ Result (`vmtest/kc-iter.sh`, KVM, HFS+ SU-ramdisk root): `load_init_program: att
 
 Known gaps: XNU's FPU/vector state is not saved across upcalls (Linux may clobber it when it schedules); `cli` sites on the return-to-user path leave the virtual IF set; one IOHIDFamily call site still has an unusable rebind target (`delta_too_large`); SMP (`cpus=1` only); nothing in this section has been run on the host.
 Tools: `tools/x86/kcwhere.py` (KC address -> fileset entry/segment/symbol), `kcdis.py` (disassemble a KC vmaddr), `kcbuild.sh` (stable wrapper; capstone lives in `~/xnulinux-build/tools/venv`). TCG exception traces: `vmtest/run-tcg.sh` (CPU `Cascadelake-Server-v5`: QEMU `max` enables LA57, which xnu.ko does not support, and XNU rejects its CPUID).
+
+### 2026-12-08 (later): launchd runs the ramdisk's userspace
+
+- /dev/null EIO: Sandbox `hook_vnode_check_open` -> `rootless_protect_device` -> `walk_all_root_devices` fails because a bare
+  md0 root has no IOMedia. Every chr-device open returned EIO. Fix: `tools/x86/kcpatch.py` NOPs the failure branch
+  (`_rootless_protect_device+0x130`, `74 1f -> 90 90`), verified against the original bytes; run automatically by kc-iter.sh.
+  Found with `mpocmp.py` (Sandbox policy-ops table matches our mac_policy_ops) and `sbtrace.py` (gdb call trace of the hook).
+- libignition failed with no reason: `/chosen boot-uuid` missing (kern.bootuuid ENOENT) and hw.target EINVAL. xnu.ko now
+  publishes boot-uuid, and IOLinux64Platform answers getTargetName ("") / getProductName (MacBookPro16,1). Ignition completes.
+- launchd SIGSEGV: #GP at `sidt` in libsystem_malloc `rack_get_thread_index`. Linux CR4 has UMIP; XNU's world now clears it.
+- xnu.ko: `csr_config` module param (default 0x843) fills boot_args csrActiveConfig.
+- Diagnostics: user-exception print (trap.c), Mach trap trace `l64mtrace=N`, sysctl/write content in `l64trace`, MAC EIO print.
+- Result: launchd runs ramrod (this ramdisk is the OTA/restore ramdisk), spawns /sbin/mount_tmpfs (fails: "could not load
+  kernel extension", tmpfs kext), update_root_mount fails, ramrod exits 1, /sbin/reboot, launchd quiesces, clean run end.
+- Next: a root image whose launchd runs a normal boot (or a custom LaunchDaemon such as /bin/sh on the console), not ramrod.
