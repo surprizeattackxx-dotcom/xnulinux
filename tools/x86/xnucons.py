@@ -142,7 +142,7 @@ def live(keep_all):
     rd.start()
     sent = []
     signal.signal(signal.SIGINT, lambda *a: s.sendall(b'\x03'))
-    print('[xnucons] connected to %s; Ctrl-C interrupts the guest command, Ctrl-D quits]' % SOCK, flush=True)
+    print('[xnucons] connected to %s; Ctrl-C interrupts the guest command, Ctrl-D quits' % SOCK, flush=True)
     s.sendall(b'\r')
     while True:
         for kind, ln in rd.take(0.05):
