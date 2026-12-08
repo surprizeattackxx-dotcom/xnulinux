@@ -597,6 +597,44 @@ edit("osfmk/i386/trap.c",
      "\t\thandled = lapic_interrupt(interrupt_num, state);\n"
      "\t}\n\n\tif (!handled) {\n")
 
+# ------------------------------------------------------------ idt64.s: no hardware `sti` in the hosted kernel
+# The system-call handlers enable interrupts with a raw `sti` before calling the C handler. Hosted XNU must keep the hardware
+# IF clear in kernel mode (Linux's interrupts would arrive in XNU's IDT at any point, including in the middle of an upcall's
+# world switch: a nested upcall then reused the host stack and the run ended in a #GP/#PF/#DF cascade right after launchd's
+# first syscalls). Hosted, HOSTED_STI sets the virtual flag through ml_set_interrupts_enabled(TRUE) instead.
+edit("osfmk/x86_64/idt64.s",
+     "#include <mach/i386/syscall_sw.h>\n",
+     "#include <mach/i386/syscall_sw.h>\n"
+     "/* LINUX64-X86 */\n"
+     "#define HOSTED_STI \\\n"
+     "\tcmpq\t$0, EXT(linux64_hook)(%rip) ; jne 7f ; sti ; jmp 8f ; \\\n"
+     "7: ; push %rbp ; mov %rsp, %rbp ; and $-16, %rsp ; \\\n"
+     "\tpush %rax ; push %rcx ; push %rdx ; push %rsi ; push %rdi ; push %r8 ; push %r9 ; push %r10 ; push %r11 ; \\\n"
+     "\tsub $8, %rsp ; mov $1, %edi ; call EXT(ml_set_interrupts_enabled) ; add $8, %rsp ; \\\n"
+     "\tpop %r11 ; pop %r10 ; pop %r9 ; pop %r8 ; pop %rdi ; pop %rsi ; pop %rdx ; pop %rcx ; pop %rax ; \\\n"
+     "\tmov %rbp, %rsp ; pop %rbp ; \\\n"
+     "8:\n")
+for _call in ("CCALL1(unix_syscall, %r15)", "CCALL1(mach_call_munger, %r15)", "CCALL1(machdep_syscall, %r15)",
+              "CCALL1(unix_syscall64, %r15)", "CCALL1(mach_call_munger64, %r15)", "CCALL1(machdep_syscall64, %r15)"):
+    edit("osfmk/x86_64/idt64.s", "\tsti\n\n\t" + _call + "\n", "\tHOSTED_STI\t/* LINUX64-X86 */\n\n\t" + _call + "\n")
+for _call in ("CCALL3(i386_exception, $(EXC_SYSCALL), %rax, $1)", "CCALL3(i386_exception, $EXC_SYSCALL, $0x6000, $1)"):
+    edit("osfmk/x86_64/idt64.s", "\tsti\n\t" + _call + "\n", "\tHOSTED_STI\t/* LINUX64-X86 */\n\t" + _call + "\n")
+
+# ------------------------------------------------------------ model_dep.c: hosted halt/reboot ends the run
+# After launchd asks for a reboot XNU prints "MACH Reboot" and spins in halt_all_cpus() forever (PEHaltRestart has no
+# hardware to act on when hosted). End the run through the panic call so insmod returns and the host keeps going.
+edit("osfmk/i386/AT386/model_dep.c",
+     "#include <libkern/crc.h>\n",
+     "#include <libkern/crc.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/AT386/model_dep.c",
+     "\t\tprintf(\"CPU halted\\n\");\n\t\tPEHaltRestart( kPEHaltCPU );\n\t}\n\twhile (1) {\n",
+     "\t\tprintf(\"CPU halted\\n\");\n\t\tPEHaltRestart( kPEHaltCPU );\n\t}\n" + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tlinux64_call2(LINUX64_CALL_PANIC,\n"
+     "\t\t    (unsigned long)(reboot ? \"hosted XNU: MACH Reboot requested, run ends\" : \"hosted XNU: CPU halt requested, run ends\"), 0);\n"
+     "\t}\n"
+     "\twhile (1) {\n")
+
 # ---------------------------------------------------------- TrustCache/Types.h (ABI drift vs the Tahoe kexts)
 # Tahoe's AMFI (built against a newer libTrustCache) walks FOUR trust-cache lists in queryRuntime(): rt->staticTCHead,
 # rt->engineeringTCHead, mutableRT->[0] and mutableRT->[1]. Our 12377.121 TrustCacheMutableRuntime_t has one head, so the
