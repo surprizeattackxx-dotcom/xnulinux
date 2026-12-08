@@ -714,32 +714,19 @@ edit("osfmk/i386/bsd_i386.c",
      "\t\t\t}\n\t\t}\n\t}\n"
      "\nskip_machcall:\n")
 
-# diagnostic (hosted): report character-device opens that fail (/dev/null returned EIO to launchd)
-edit("bsd/miscfs/specfs/spec_vnops.c",
-     "\t\terror = (*cdevsw[maj].d_open)(dev, ap->a_mode, S_IFCHR, p);\n\n\t\tif (error == 0) {\n\t\t\tvp->v_specinfo->si_opencount++;\n\t\t}\n",
-     "\t\terror = (*cdevsw[maj].d_open)(dev, ap->a_mode, S_IFCHR, p);\n" + MARK +
-     "\t\t{\n\t\t\textern unsigned long linux64_hook;\n"
-     "\t\t\tif (linux64_hook && error) {\n"
-     "\t\t\t\tprintf(\"l64 spec_open chr maj %d min %d d_open %p -> %d\\n\", maj, minor(dev), (void *)cdevsw[maj].d_open, error);\n"
-     "\t\t\t}\n\t\t}\n"
-     "\n\t\tif (error == 0) {\n\t\t\tvp->v_specinfo->si_opencount++;\n\t\t}\n")
-
-# diagnostic (hosted): which step of vn_open_auth() fails
-edit("bsd/vfs/vfs_vnops.c",
-     "\t\t\terror = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);\n\t\t\tif (error) {\n\t\t\t\tgoto bad;\n",
-     "\t\t\terror = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);\n\t\t\tif (error) {\n" + MARK +
-     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook) printf(\"l64 vn_open: authorize_open_existing -> %d\\n\", error); }\n"
-     "\t\t\t\tgoto bad;\n")
-edit("bsd/vfs/vfs_vnops.c",
-     "\t\t\tif (error) {\n\t\t\t\tgoto bad;\n\t\t\t}\n\t\t}\n\t\tneed_vnop_open = FALSE;\n",
-     "\t\t\tif (error) {\n" + MARK +
-     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook) printf(\"l64 vn_open: VNOP_OPEN -> %d\\n\", error); }\n"
-     "\t\t\t\tgoto bad;\n\t\t\t}\n\t\t}\n\t\tneed_vnop_open = FALSE;\n")
-edit("bsd/vfs/vfs_vnops.c",
-     "\t\tdo {\n\t\t\tif ((error = namei(ndp))) {\n\t\t\t\tgoto out;\n\t\t\t}\n\t\t\tvp = ndp->ni_vp;\n",
-     "\t\tdo {\n\t\t\tif ((error = namei(ndp))) {\n" + MARK +
-     "\t\t\t\t{ extern unsigned long linux64_hook; if (linux64_hook && error != ENOENT) printf(\"l64 vn_open: namei -> %d\\n\", error); }\n"
-     "\t\t\t\tgoto out;\n\t\t\t}\n\t\t\tvp = ndp->ni_vp;\n")
+# hosted: XNU's calendar from the host's wall clock (no RTC; the x86 platform expert has no time source)
+edit("iokit/Kernel/IOPlatformExpert.cpp",
+     "#include <IOKit/IOPlatformExpert.h>\n",
+     "#include <IOKit/IOPlatformExpert.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("iokit/Kernel/IOPlatformExpert.cpp",
+     "\t*secs = 0;\n\tif (gIOPlatform) {\n\t\tgIOPlatform->getUTCTimeOfDay(secs, &nsecs);\n\t}\n",
+     "\t*secs = 0;\n" + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tuint64_t host[2] = { 0, 0 };\t/* {seconds, nanoseconds} UTC, upcall 812 */\n"
+     "\t\tlinux64_call(LINUX64_CALL_WALLCLOCK, host);\n"
+     "\t\t*secs = (clock_sec_t)host[0];\n"
+     "\t\tnsecs = (clock_nsec_t)(host[1] % NSEC_PER_SEC);\n"
+     "\t} else if (gIOPlatform) {\n\t\tgIOPlatform->getUTCTimeOfDay(secs, &nsecs);\n\t}\n")
 
 # diagnostic (hosted): name the MAC policy and hook behind an EIO
 edit("security/mac_internal.h",
@@ -849,8 +836,8 @@ edit("libkern/crypto/corecrypto_rand.c",
 edit("iokit/Kernel/IOPlatformExpert.cpp",
      "class IOPanicPlatform : IOPlatformExpert {\n",
      MARK +
-     "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
-     "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
+     "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
+     "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n/* hw.machine (uname -m) and hw.model, as an Intel Mac reports them */\nbool\nIOLinux64Platform::getMachineName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"x86_64\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getModelName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
      "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tregisterService();\n\treturn true;\n}\n\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",

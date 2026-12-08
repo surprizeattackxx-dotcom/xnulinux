@@ -840,3 +840,27 @@ Tools: `tools/x86/kcwhere.py` (KC address -> fileset entry/segment/symbol), `kcd
 - Result: launchd runs ramrod (this ramdisk is the OTA/restore ramdisk), spawns /sbin/mount_tmpfs (fails: "could not load
   kernel extension", tmpfs kext), update_root_mount fails, ramrod exits 1, /sbin/reboot, launchd quiesces, clean run end.
 - Next: a root image whose launchd runs a normal boot (or a custom LaunchDaemon such as /bin/sh on the console), not ramrod.
+
+### 2026-12-08 (evening): an interactive shell on the hosted console
+
+The update ramdisk has no shell, and its launchd runs the updater (ramrod), which reboots. A small root now replaces it:
+
+- `tools/x86/userland/build-userland.sh` cross-builds dash 0.5.13.3 (/bin/sh), toybox 0.8.15 (129 commands) and
+  `l64tools` (ps, sysctl incl. `-w`, ctty) on Linux: LLVM clang + macOS 26.1 SDK headers, linked by cctools-port ld64
+  against the ramdisk's REAL dylibs (that ld64 cannot read .tbd stubs). dash's mksignames is a host program; it is fed a
+  Darwin `signal.h` generated from the SDK so the signal table has Darwin numbers.
+- `tools/x86/userland/mkroot-shell.sh` copies the extracted x86_64SURamDisk tree, adds the tools, removes
+  `com.apple.ramrod.plist` and adds the launchd job `com.xnulinux.console-shell` (`/etc/l64-console.sh`: banner, then
+  `ctty /bin/sh -i` on /dev/console, KeepAlive), then builds the HFS+ image with `mkhfsplus.py`.
+- Console input: the VM's ttyS0 is a QEMU socket chardev; the guest init forwards it into xnu.ko's `console_in`.
+  `tools/x86/xnucons.py` drives it (`live`, `run CMD...`). The socket must be drained: QEMU's 16550 drops bytes
+  (in serial.log too) when a connected client stops reading.
+- Kernel: `PEGetUTCTimeOfDay` takes the host wall clock (LINUX64_CALL_WALLCLOCK) when hosted, so `date`/boottime are
+  real; IOLinux64Platform answers hw.machine (x86_64) and hw.model (MacBookPro16,1). The /dev/null EIO diagnostics
+  (spec_open, vn_open) are removed.
+- The shell must own the console as its controlling tty (`ctty`): a short-lived session that took the console with
+  TIOCSCTTY revoked it on exit and killed the shell. With it, dash has job control (`$-` = smi) and ^C works.
+- Verified in the VM (KVM): launchd -> console-shell job -> dash prompt about 37 s after XNU entry; uname -a (x86_64),
+  date (real UTC), ps (kernel_task, launchd, syslogd, sh, ps), sysctl, mount -uw / (root writable, RAM only), files
+  written and read back, ^C on `sleep 100` -> status 130. No panics.
+- Known: the idle VM holds one host core at 100%; the root has 26 MB free; no networking, no storage beyond md0.

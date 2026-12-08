@@ -1,0 +1,4 @@
+# xnulinux: interactive dash setup ($ENV). The prompt ends in "# " so xnu.ko shows it before a newline arrives.
+PS1='xnu:$PWD# '
+export PS1
+alias ll='ls -l'
