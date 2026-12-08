@@ -12,7 +12,7 @@ Stages (--stage N stops after stage N; the output file then holds the work of st
   1  symbol map   every Apple-kernel address reached from a kext (call/jmp rel32 target or chained-pointer target) is named
                   through the kernel entry's LC_SYMTAB (exact symbol, else nearest preceding symbol + delta) and looked up by
                   name (llvm-nm) in the new kernel.
-  2  calls        the rel32 of every direct call/jmp from kext code into the kernel is rewritten (int32 range checked). Sites come
+  2  calls        the rel32 of every direct call/jmp/jcc from kext code into the kernel is rewritten (int32 range checked). Sites come
                   from a capstone skipdata sweep (as in kcrebind.py) plus a brute-force E8/E9 pass for sites the sweep lost sync on.
                   A site whose target is not a symbol (data bytes in __text that decode as a call) is left alone and reported.
   3  chains       the 30-bit target field (offset from the lowest vmaddr) of every format-11 chained pointer
@@ -217,7 +217,15 @@ def scan_calls(kc):
                     else:
                         st['odd_encoding'] += 1
                 elif mn[0] == 'j' and ops.startswith('0x') and kc.in_kernel(int(ops, 16)):
-                    st['jcc_into_kernel'] += 1
+                    # Conditional tail calls (`jne _proc_pid`): 0F 8x rel32. These must be rebound like call/jmp; left alone
+                    # they jump into the middle of whatever the new kernel has at Apple's old address.
+                    t = int(ops, 16)
+                    ins = d[o + a - sva:o + a - sva + size]
+                    if size >= 6 and ins[-6] == 0x0F and 0x80 <= ins[-5] <= 0x8F and struct.unpack('<i', ins[-4:])[0] == t - (a + size):
+                        sites.append((name, a + size - 4, a, size, mn, t))
+                        st['jcc_into_kernel'] += 1
+                    else:
+                        st['odd_encoding'] += 1
                 elif mn == '.byte':
                     st['skipdata_bytes'] += size
             st['sections'] += 1

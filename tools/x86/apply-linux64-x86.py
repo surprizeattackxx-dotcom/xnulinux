@@ -260,7 +260,7 @@ edit("osfmk/i386/pmCPU.c",
      + MARK +
      "\tif (linux64_hook) {\n"
      "\t\tlinux64_count(LINUX64_CTR_MACHINE_IDLE);\n"
-     "\t\t{ static unsigned dtn; if (++dtn == 1500) linux64_x86_dump_threads(); }\n"
+     "\t\t(void)linux64_x86_dump_threads;\t/* thread dump diagnostic: off (its list walk faults) */\n"
      "\t\tuint64_t deadline = my_cpu->rtclock_timer.deadline;\n"
      "\t\tuint64_t ns = deadline > ctime ? (deadline - ctime) / 1000ULL : 0;\n"
      "\t\tif (linux64_call2(LINUX64_CALL_IDLE, ns,\n"
@@ -563,6 +563,54 @@ edit("osfmk/i386/i386_init.c",
      "\t\tIdlePDPT[510] = hd[510];\t/* Linux kernel text */\n"
      "\t\tIdlePDPT[511] = hd[511];\t/* Linux module area */\n"
      "\t}\n\n\tpostcode(VSTART_SET_CR3);\n")
+# pmap_create() gives every new address space only XNU's own kernel slots (kernel, kexts, physmap, double map). The Linux slots
+# grafted above (direct map: the upcall host stack, W save area) were missing from task pmaps, so the first upcall made while a
+# task's CR3 was live (launchd's, right after "VM Swap Subsystem is ON") pushed onto an unmapped host stack: #PF -> #DF loop.
+# Share every kernel-half slot the kernel pmap has with the new pmap, as XNU already does for its own slots.
+edit("osfmk/x86_64/pmap.c",
+     "\t\tpml4_entry_t    *pml4u = pmap64_user_pml4(p, 0ULL);\n\t\tpml4u[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];\n",
+     "\t\tpml4_entry_t    *pml4u = pmap64_user_pml4(p, 0ULL);\n\t\tpml4u[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];\n"
+     + MARK +
+     "\t\tif (linux64_hook) {\n"
+     "\t\t\tfor (i = 256; i < 512; i++) {\n"
+     "\t\t\t\tif (!pml4[i] && kpml4[i]) {\n\t\t\t\t\tpml4[i] = kpml4[i];\n\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t}\n")
+
+# ------------------------------------------------------------ trap.c interrupt(): host interrupts from user mode
+# Hosted XNU keeps the hardware IF clear in the kernel and never programs the real LAPIC/IOAPIC, so every hardware vector that
+# reaches XNU's IDT is one of Linux's. That only happens while user code runs (iretq restores the user IF=1): the first was
+# Linux's LOCAL_TIMER_VECTOR 0xEC arriving in launchd, which went to PE_incoming_interrupt() and called a NULL handler.
+# The CPU has already accepted the vector (in service at the LAPIC, not pending any more), so hand Linux the vector number:
+# the host replays it through its own IDT (which EOIs it) and may schedule. XNU's own timer has no hardware interrupt when
+# hosted, so run rtclock_intr() here once its deadline has passed (quantum expiry/preemption of user code).
+edit("osfmk/i386/trap.c",
+     "\tipl = get_preemption_level();\n\n\t/*\n\t * Handle local APIC interrupts\n\t * else call platform expert for devices.\n\t */\n\thandled = lapic_interrupt(interrupt_num, state);\n\n\tif (!handled) {\n",
+     "\tipl = get_preemption_level();\n\n" + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tlinux64_call2(LINUX64_CALL_PREEMPTED, user_mode ? 0 : 1, (unsigned long)interrupt_num);\n"
+     "\t\tif (mach_absolute_time() >= cdp->rtclock_timer.deadline) {\n"
+     "\t\t\trtclock_intr(state);\n"
+     "\t\t}\n"
+     "\t\thandled = 1;\n"
+     "\t} else {\n"
+     "\t\thandled = lapic_interrupt(interrupt_num, state);\n"
+     "\t}\n\n\tif (!handled) {\n")
+
+# ---------------------------------------------------------- TrustCache/Types.h (ABI drift vs the Tahoe kexts)
+# Tahoe's AMFI (built against a newer libTrustCache) walks FOUR trust-cache lists in queryRuntime(): rt->staticTCHead,
+# rt->engineeringTCHead, mutableRT->[0] and mutableRT->[1]. Our 12377.121 TrustCacheMutableRuntime_t has one head, so the
+# fourth list head was the next kernel variable (trust_cache_rt_lock, value 0x33000000) and the first exec (launchd) faulted
+# in AMFI queryChain(). Give both runtime structs the newer kext's room, zeroed by trustCacheInitializeRuntime()'s memset.
+edit("EXTERNAL_HEADERS/TrustCache/Types.h",
+     "    /* Loadable trust caches on the system */\n    TrustCache_t *loadableTCHead;\n} TrustCacheMutableRuntime_t;\n",
+     "    /* Loadable trust caches on the system */\n    TrustCache_t *loadableTCHead;\n"
+     "    /* LINUX64-X86: second list head + spare room the Tahoe AMFI kext expects (kept zero) */\n"
+     "    TrustCache_t *linux64_tcHead2;\n    uintptr_t linux64_reserved[6];\n} TrustCacheMutableRuntime_t;\n")
+edit("EXTERNAL_HEADERS/TrustCache/Types.h",
+     "    /* Mutable runtime instance */\n    TrustCacheMutableRuntime_t *mutableRT;\n} TrustCacheRuntime_t;\n",
+     "    /* Mutable runtime instance */\n    TrustCacheMutableRuntime_t *mutableRT;\n"
+     "    /* LINUX64-X86: spare room for newer-kext fields (kept zero) */\n    uintptr_t linux64_reserved[6];\n} TrustCacheRuntime_t;\n")
 
 # ------------------------------------------------------------------- tsc.c
 # tsc_init() derives the TSC frequency from CPUID leaf 0x15 (zero in a VM, and not meaningful for a hosted kernel) or the
@@ -694,12 +742,13 @@ edit("osfmk/i386/lapic_native.c",
 # ------------------------------------------------------------------- proc_reg.h
 # A hosted XNU shares the CPU with Linux: XNU's writes to LSTAR/STAR/FMASK/SYSENTER_*, EFER, PAT, the MTRRs, DEBUGCTL, the perf
 # counters and the feature controls would break Linux's syscall entry and memory typing after the first upcall. Only the segment base
-# MSRs pass (the world switch already swaps them); everything else is dropped. XNU's own user-mode entry will need these per world
-# later (swap in the world switch), not by letting XNU write them.
+# MSRs pass (the world switch already swaps them) and so do the SYSCALL MSRs STAR/LSTAR/CSTAR/FMASK: xnu.ko puts Linux's back on
+# every upcall and at world exit, and XNU's before resuming it (without them launchd's first `syscall` entered Linux's entry
+# point under XNU's page tables). Everything else is dropped.
 edit("osfmk/i386/proc_reg.h",
      "#define wrmsr(msr, lo, hi) \\\n\t__asm__ volatile(\"wrmsr\" : : \"c\" (msr), \"a\" (lo), \"d\" (hi))\n",
      MARK + "extern unsigned long linux64_hook;\n"
-     "static inline int\nlinux64_msr_write_ok(uint32_t msr)\n{\n\treturn !linux64_hook || msr == 0xc0000100 || msr == 0xc0000101 || msr == 0xc0000102;\n}\n\n"
+     "static inline int\nlinux64_msr_write_ok(uint32_t msr)\n{\n\treturn !linux64_hook || msr == 0xc0000100 || msr == 0xc0000101 || msr == 0xc0000102 || (msr >= 0xc0000081 && msr <= 0xc0000084);\n}\n\n"
      "#define wrmsr(msr, lo, hi) \\\n\tdo { \\\n\t\tif (linux64_msr_write_ok(msr)) { \\\n\t\t\t__asm__ volatile(\"wrmsr\" : : \"c\" (msr), \"a\" (lo), \"d\" (hi)); \\\n\t\t} \\\n\t} while (0)\n")
 
 print("x86 LINUX64 machine layer applied")

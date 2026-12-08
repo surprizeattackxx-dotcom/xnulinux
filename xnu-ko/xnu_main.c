@@ -10,11 +10,13 @@
  */
 #include <linux/module.h>
 #include <linux/smp.h>
+#include <linux/uaccess.h>
 #ifdef CONFIG_X86_64
 #include <asm/tsc.h>
 #include <asm/io.h>
 #include <asm/special_insns.h>
 #include <asm/pgtable_types.h>
+#include <asm/msr.h>
 #endif
 #include "../fki-ko/fki.h"
 #include "xrt.h"
@@ -88,13 +90,51 @@ static inline unsigned this_slot(void)
 }
 
 #ifdef CONFIG_X86_64
+/*
+ * The SYSCALL MSRs belong to whichever kernel's world is live. XNU writes its own (user `syscall` must reach XNU's entry, not
+ * Linux's under XNU's page tables, which ended in a #PF/#DF loop on launchd's first system call); Linux code only runs in an
+ * upcall or after the run, so its values go back on every upcall and when the world exits, and XNU's are restored before
+ * resuming it. Linux's values are the same on every CPU, but keep both per CPU slot.
+ */
+static const u32 x86_sys_msr[4] = { MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SYSCALL_MASK };
+static u64 x86_sys_lin[LINUX64_CPU_SLOTS][4], x86_sys_xnu[LINUX64_CPU_SLOTS][4];
+
+static void x86_sys_msrs_to_linux(unsigned s)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		u64 v = native_rdmsrq(x86_sys_msr[i]);
+		x86_sys_xnu[s][i] = v;
+		if (v != x86_sys_lin[s][i])
+			native_wrmsrq(x86_sys_msr[i], x86_sys_lin[s][i]);
+	}
+}
+
+static void x86_sys_msrs_to_xnu(unsigned s)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		if (x86_sys_xnu[s][i] != x86_sys_lin[s][i])
+			native_wrmsrq(x86_sys_msr[i], x86_sys_xnu[s][i]);
+}
+
 /* The C wrappers resolve this CPU's save area; world_x86.S does the actual switch. */
 long xnu_world_call(unsigned long fn, unsigned long arg)
 {
-	struct xnu_world *w = xnu_worlds[this_slot()];
+	unsigned s = this_slot();
+	struct xnu_world *w = xnu_worlds[s];
+	long r;
+	int i;
 
+	for (i = 0; i < 4; i++)
+		x86_sys_lin[s][i] = native_rdmsrq(x86_sys_msr[i]);
 	w->linux_gdt_rw = fki_gdt_rw_alias();
-	return xnu_world_switch_in(w, fn, arg);
+	r = xnu_world_switch_in(w, fn, arg);
+	for (i = 0; i < 4; i++)		/* the world is gone (returned, aborted or faulted out): Linux's entry points back */
+		native_wrmsrq(x86_sys_msr[i], x86_sys_lin[s][i]);
+	return r;
 }
 
 long xnu_world_upcall(unsigned long stage, unsigned long a1, unsigned long a2)
@@ -617,6 +657,265 @@ static inline void acct_add(unsigned long call, u64_t ticks)
 
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2);
+
+#ifdef CONFIG_X86_64
+/* Is va mapped in the page tables live in CR3 right now (XNU's, during an upcall)? Every table page is real RAM, so the
+ * walk reads them through Linux's direct map. Only used by panic diagnostics. */
+static int x86_va_mapped(unsigned long va)
+{
+	unsigned long e = __read_cr3() & PTE_PFN_MASK;
+	static const int shift[4] = { 39, 30, 21, 12 };
+	int l;
+
+	for (l = 0; l < 4; l++) {
+		e = ((unsigned long *)phys_to_virt(e))[(va >> shift[l]) & 511];
+		if (!(e & _PAGE_PRESENT))
+			return 0;
+		if (l && l < 3 && (e & _PAGE_PSE))
+			return 1;
+		e &= PTE_PFN_MASK;
+	}
+	return 1;
+}
+#endif
+#ifdef CONFIG_X86_64
+/*
+ * A hardware interrupt that reached XNU's IDT (only possible while XNU user code runs with IF=1) was accepted by the CPU
+ * there: it is in service at the LAPIC and will not be delivered again. Replay it through Linux's IDT, which is loaded
+ * during an upcall, so Linux's own handler runs and EOIs it, as KVM does for external interrupts after a VM exit.
+ * `int n` from CPL0 pushes the same frame as a hardware interrupt for n >= 32 (no error code).
+ */
+static void x86_replay_vector(unsigned long v)
+{
+	switch (v) {
+	case 32: asm volatile("int $32" ::: "memory"); break;
+	case 33: asm volatile("int $33" ::: "memory"); break;
+	case 34: asm volatile("int $34" ::: "memory"); break;
+	case 35: asm volatile("int $35" ::: "memory"); break;
+	case 36: asm volatile("int $36" ::: "memory"); break;
+	case 37: asm volatile("int $37" ::: "memory"); break;
+	case 38: asm volatile("int $38" ::: "memory"); break;
+	case 39: asm volatile("int $39" ::: "memory"); break;
+	case 40: asm volatile("int $40" ::: "memory"); break;
+	case 41: asm volatile("int $41" ::: "memory"); break;
+	case 42: asm volatile("int $42" ::: "memory"); break;
+	case 43: asm volatile("int $43" ::: "memory"); break;
+	case 44: asm volatile("int $44" ::: "memory"); break;
+	case 45: asm volatile("int $45" ::: "memory"); break;
+	case 46: asm volatile("int $46" ::: "memory"); break;
+	case 47: asm volatile("int $47" ::: "memory"); break;
+	case 48: asm volatile("int $48" ::: "memory"); break;
+	case 49: asm volatile("int $49" ::: "memory"); break;
+	case 50: asm volatile("int $50" ::: "memory"); break;
+	case 51: asm volatile("int $51" ::: "memory"); break;
+	case 52: asm volatile("int $52" ::: "memory"); break;
+	case 53: asm volatile("int $53" ::: "memory"); break;
+	case 54: asm volatile("int $54" ::: "memory"); break;
+	case 55: asm volatile("int $55" ::: "memory"); break;
+	case 56: asm volatile("int $56" ::: "memory"); break;
+	case 57: asm volatile("int $57" ::: "memory"); break;
+	case 58: asm volatile("int $58" ::: "memory"); break;
+	case 59: asm volatile("int $59" ::: "memory"); break;
+	case 60: asm volatile("int $60" ::: "memory"); break;
+	case 61: asm volatile("int $61" ::: "memory"); break;
+	case 62: asm volatile("int $62" ::: "memory"); break;
+	case 63: asm volatile("int $63" ::: "memory"); break;
+	case 64: asm volatile("int $64" ::: "memory"); break;
+	case 65: asm volatile("int $65" ::: "memory"); break;
+	case 66: asm volatile("int $66" ::: "memory"); break;
+	case 67: asm volatile("int $67" ::: "memory"); break;
+	case 68: asm volatile("int $68" ::: "memory"); break;
+	case 69: asm volatile("int $69" ::: "memory"); break;
+	case 70: asm volatile("int $70" ::: "memory"); break;
+	case 71: asm volatile("int $71" ::: "memory"); break;
+	case 72: asm volatile("int $72" ::: "memory"); break;
+	case 73: asm volatile("int $73" ::: "memory"); break;
+	case 74: asm volatile("int $74" ::: "memory"); break;
+	case 75: asm volatile("int $75" ::: "memory"); break;
+	case 76: asm volatile("int $76" ::: "memory"); break;
+	case 77: asm volatile("int $77" ::: "memory"); break;
+	case 78: asm volatile("int $78" ::: "memory"); break;
+	case 79: asm volatile("int $79" ::: "memory"); break;
+	case 80: asm volatile("int $80" ::: "memory"); break;
+	case 81: asm volatile("int $81" ::: "memory"); break;
+	case 82: asm volatile("int $82" ::: "memory"); break;
+	case 83: asm volatile("int $83" ::: "memory"); break;
+	case 84: asm volatile("int $84" ::: "memory"); break;
+	case 85: asm volatile("int $85" ::: "memory"); break;
+	case 86: asm volatile("int $86" ::: "memory"); break;
+	case 87: asm volatile("int $87" ::: "memory"); break;
+	case 88: asm volatile("int $88" ::: "memory"); break;
+	case 89: asm volatile("int $89" ::: "memory"); break;
+	case 90: asm volatile("int $90" ::: "memory"); break;
+	case 91: asm volatile("int $91" ::: "memory"); break;
+	case 92: asm volatile("int $92" ::: "memory"); break;
+	case 93: asm volatile("int $93" ::: "memory"); break;
+	case 94: asm volatile("int $94" ::: "memory"); break;
+	case 95: asm volatile("int $95" ::: "memory"); break;
+	case 96: asm volatile("int $96" ::: "memory"); break;
+	case 97: asm volatile("int $97" ::: "memory"); break;
+	case 98: asm volatile("int $98" ::: "memory"); break;
+	case 99: asm volatile("int $99" ::: "memory"); break;
+	case 100: asm volatile("int $100" ::: "memory"); break;
+	case 101: asm volatile("int $101" ::: "memory"); break;
+	case 102: asm volatile("int $102" ::: "memory"); break;
+	case 103: asm volatile("int $103" ::: "memory"); break;
+	case 104: asm volatile("int $104" ::: "memory"); break;
+	case 105: asm volatile("int $105" ::: "memory"); break;
+	case 106: asm volatile("int $106" ::: "memory"); break;
+	case 107: asm volatile("int $107" ::: "memory"); break;
+	case 108: asm volatile("int $108" ::: "memory"); break;
+	case 109: asm volatile("int $109" ::: "memory"); break;
+	case 110: asm volatile("int $110" ::: "memory"); break;
+	case 111: asm volatile("int $111" ::: "memory"); break;
+	case 112: asm volatile("int $112" ::: "memory"); break;
+	case 113: asm volatile("int $113" ::: "memory"); break;
+	case 114: asm volatile("int $114" ::: "memory"); break;
+	case 115: asm volatile("int $115" ::: "memory"); break;
+	case 116: asm volatile("int $116" ::: "memory"); break;
+	case 117: asm volatile("int $117" ::: "memory"); break;
+	case 118: asm volatile("int $118" ::: "memory"); break;
+	case 119: asm volatile("int $119" ::: "memory"); break;
+	case 120: asm volatile("int $120" ::: "memory"); break;
+	case 121: asm volatile("int $121" ::: "memory"); break;
+	case 122: asm volatile("int $122" ::: "memory"); break;
+	case 123: asm volatile("int $123" ::: "memory"); break;
+	case 124: asm volatile("int $124" ::: "memory"); break;
+	case 125: asm volatile("int $125" ::: "memory"); break;
+	case 126: asm volatile("int $126" ::: "memory"); break;
+	case 127: asm volatile("int $127" ::: "memory"); break;
+	case 128: asm volatile("int $128" ::: "memory"); break;
+	case 129: asm volatile("int $129" ::: "memory"); break;
+	case 130: asm volatile("int $130" ::: "memory"); break;
+	case 131: asm volatile("int $131" ::: "memory"); break;
+	case 132: asm volatile("int $132" ::: "memory"); break;
+	case 133: asm volatile("int $133" ::: "memory"); break;
+	case 134: asm volatile("int $134" ::: "memory"); break;
+	case 135: asm volatile("int $135" ::: "memory"); break;
+	case 136: asm volatile("int $136" ::: "memory"); break;
+	case 137: asm volatile("int $137" ::: "memory"); break;
+	case 138: asm volatile("int $138" ::: "memory"); break;
+	case 139: asm volatile("int $139" ::: "memory"); break;
+	case 140: asm volatile("int $140" ::: "memory"); break;
+	case 141: asm volatile("int $141" ::: "memory"); break;
+	case 142: asm volatile("int $142" ::: "memory"); break;
+	case 143: asm volatile("int $143" ::: "memory"); break;
+	case 144: asm volatile("int $144" ::: "memory"); break;
+	case 145: asm volatile("int $145" ::: "memory"); break;
+	case 146: asm volatile("int $146" ::: "memory"); break;
+	case 147: asm volatile("int $147" ::: "memory"); break;
+	case 148: asm volatile("int $148" ::: "memory"); break;
+	case 149: asm volatile("int $149" ::: "memory"); break;
+	case 150: asm volatile("int $150" ::: "memory"); break;
+	case 151: asm volatile("int $151" ::: "memory"); break;
+	case 152: asm volatile("int $152" ::: "memory"); break;
+	case 153: asm volatile("int $153" ::: "memory"); break;
+	case 154: asm volatile("int $154" ::: "memory"); break;
+	case 155: asm volatile("int $155" ::: "memory"); break;
+	case 156: asm volatile("int $156" ::: "memory"); break;
+	case 157: asm volatile("int $157" ::: "memory"); break;
+	case 158: asm volatile("int $158" ::: "memory"); break;
+	case 159: asm volatile("int $159" ::: "memory"); break;
+	case 160: asm volatile("int $160" ::: "memory"); break;
+	case 161: asm volatile("int $161" ::: "memory"); break;
+	case 162: asm volatile("int $162" ::: "memory"); break;
+	case 163: asm volatile("int $163" ::: "memory"); break;
+	case 164: asm volatile("int $164" ::: "memory"); break;
+	case 165: asm volatile("int $165" ::: "memory"); break;
+	case 166: asm volatile("int $166" ::: "memory"); break;
+	case 167: asm volatile("int $167" ::: "memory"); break;
+	case 168: asm volatile("int $168" ::: "memory"); break;
+	case 169: asm volatile("int $169" ::: "memory"); break;
+	case 170: asm volatile("int $170" ::: "memory"); break;
+	case 171: asm volatile("int $171" ::: "memory"); break;
+	case 172: asm volatile("int $172" ::: "memory"); break;
+	case 173: asm volatile("int $173" ::: "memory"); break;
+	case 174: asm volatile("int $174" ::: "memory"); break;
+	case 175: asm volatile("int $175" ::: "memory"); break;
+	case 176: asm volatile("int $176" ::: "memory"); break;
+	case 177: asm volatile("int $177" ::: "memory"); break;
+	case 178: asm volatile("int $178" ::: "memory"); break;
+	case 179: asm volatile("int $179" ::: "memory"); break;
+	case 180: asm volatile("int $180" ::: "memory"); break;
+	case 181: asm volatile("int $181" ::: "memory"); break;
+	case 182: asm volatile("int $182" ::: "memory"); break;
+	case 183: asm volatile("int $183" ::: "memory"); break;
+	case 184: asm volatile("int $184" ::: "memory"); break;
+	case 185: asm volatile("int $185" ::: "memory"); break;
+	case 186: asm volatile("int $186" ::: "memory"); break;
+	case 187: asm volatile("int $187" ::: "memory"); break;
+	case 188: asm volatile("int $188" ::: "memory"); break;
+	case 189: asm volatile("int $189" ::: "memory"); break;
+	case 190: asm volatile("int $190" ::: "memory"); break;
+	case 191: asm volatile("int $191" ::: "memory"); break;
+	case 192: asm volatile("int $192" ::: "memory"); break;
+	case 193: asm volatile("int $193" ::: "memory"); break;
+	case 194: asm volatile("int $194" ::: "memory"); break;
+	case 195: asm volatile("int $195" ::: "memory"); break;
+	case 196: asm volatile("int $196" ::: "memory"); break;
+	case 197: asm volatile("int $197" ::: "memory"); break;
+	case 198: asm volatile("int $198" ::: "memory"); break;
+	case 199: asm volatile("int $199" ::: "memory"); break;
+	case 200: asm volatile("int $200" ::: "memory"); break;
+	case 201: asm volatile("int $201" ::: "memory"); break;
+	case 202: asm volatile("int $202" ::: "memory"); break;
+	case 203: asm volatile("int $203" ::: "memory"); break;
+	case 204: asm volatile("int $204" ::: "memory"); break;
+	case 205: asm volatile("int $205" ::: "memory"); break;
+	case 206: asm volatile("int $206" ::: "memory"); break;
+	case 207: asm volatile("int $207" ::: "memory"); break;
+	case 208: asm volatile("int $208" ::: "memory"); break;
+	case 209: asm volatile("int $209" ::: "memory"); break;
+	case 210: asm volatile("int $210" ::: "memory"); break;
+	case 211: asm volatile("int $211" ::: "memory"); break;
+	case 212: asm volatile("int $212" ::: "memory"); break;
+	case 213: asm volatile("int $213" ::: "memory"); break;
+	case 214: asm volatile("int $214" ::: "memory"); break;
+	case 215: asm volatile("int $215" ::: "memory"); break;
+	case 216: asm volatile("int $216" ::: "memory"); break;
+	case 217: asm volatile("int $217" ::: "memory"); break;
+	case 218: asm volatile("int $218" ::: "memory"); break;
+	case 219: asm volatile("int $219" ::: "memory"); break;
+	case 220: asm volatile("int $220" ::: "memory"); break;
+	case 221: asm volatile("int $221" ::: "memory"); break;
+	case 222: asm volatile("int $222" ::: "memory"); break;
+	case 223: asm volatile("int $223" ::: "memory"); break;
+	case 224: asm volatile("int $224" ::: "memory"); break;
+	case 225: asm volatile("int $225" ::: "memory"); break;
+	case 226: asm volatile("int $226" ::: "memory"); break;
+	case 227: asm volatile("int $227" ::: "memory"); break;
+	case 228: asm volatile("int $228" ::: "memory"); break;
+	case 229: asm volatile("int $229" ::: "memory"); break;
+	case 230: asm volatile("int $230" ::: "memory"); break;
+	case 231: asm volatile("int $231" ::: "memory"); break;
+	case 232: asm volatile("int $232" ::: "memory"); break;
+	case 233: asm volatile("int $233" ::: "memory"); break;
+	case 234: asm volatile("int $234" ::: "memory"); break;
+	case 235: asm volatile("int $235" ::: "memory"); break;
+	case 236: asm volatile("int $236" ::: "memory"); break;
+	case 237: asm volatile("int $237" ::: "memory"); break;
+	case 238: asm volatile("int $238" ::: "memory"); break;
+	case 239: asm volatile("int $239" ::: "memory"); break;
+	case 240: asm volatile("int $240" ::: "memory"); break;
+	case 241: asm volatile("int $241" ::: "memory"); break;
+	case 242: asm volatile("int $242" ::: "memory"); break;
+	case 243: asm volatile("int $243" ::: "memory"); break;
+	case 244: asm volatile("int $244" ::: "memory"); break;
+	case 245: asm volatile("int $245" ::: "memory"); break;
+	case 246: asm volatile("int $246" ::: "memory"); break;
+	case 247: asm volatile("int $247" ::: "memory"); break;
+	case 248: asm volatile("int $248" ::: "memory"); break;
+	case 249: asm volatile("int $249" ::: "memory"); break;
+	case 250: asm volatile("int $250" ::: "memory"); break;
+	case 251: asm volatile("int $251" ::: "memory"); break;
+	case 252: asm volatile("int $252" ::: "memory"); break;
+	case 253: asm volatile("int $253" ::: "memory"); break;
+	case 254: asm volatile("int $254" ::: "memory"); break;
+	case 255: asm volatile("int $255" ::: "memory"); break;
+	default: break;
+	}
+}
+#endif
 /* each CPU's host calls so far, the last one's number, and whether it is inside one: the monitor's silent-CPU check */
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS], last_call_slot[LINUX64_CPU_SLOTS];
 static volatile int in_call_slot[LINUX64_CPU_SLOTS];
@@ -639,6 +938,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		}
 	}
 #endif
+#ifdef CONFIG_X86_64
+	x86_sys_msrs_to_linux(in_s);
+#endif
 	in_xnu = 0;
 	if (*(volatile int *)&stop_run) {	/* the host asked the run to end (scripts/xnulinux-boot.sh stop): XNU is abandoned here */
 		logs("xnu: run stopped by the host (stop_run)");
@@ -650,6 +952,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	in_call_slot[in_s] = 0;
 	acct_add(call, fki_counter() - t0);
 	if (!r) in_xnu = 1;
+#ifdef CONFIG_X86_64
+	if (!r) x86_sys_msrs_to_xnu(in_s);	/* resuming XNU (non-zero: the run ends; xnu_world_call puts Linux's back) */
+#endif
 	return r;
 }
 
@@ -794,6 +1099,9 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		logs("xnu: probes done");
 	}
 	if (call == LINUX64_CALL_PREEMPTED) {		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
+#ifdef CONFIG_X86_64
+		x86_replay_vector(a2);		/* a2 = the vector XNU's IDT took (x86 only) */
+#endif
 		fki_yield();
 		return 0;
 	}
@@ -838,6 +1146,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			 * into the kernel image (the host script symbolizes them with the slide printed here) */
 			unsigned long *sp = __builtin_frame_address(0);
 			unsigned long end = ((unsigned long)sp & ~0xfffUL) + 0x1000, n = 0;
+			unsigned long *first;
 			{	/* the trapped context's RSP is in the message ("RSP: 0x...."): scan that thread stack instead */
 				unsigned long fr = 0; unsigned k;
 
@@ -855,8 +1164,16 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			}
 
 			logkv("xnu: image slide", xnu_slide_dbg);
+			first = sp;
 			for (; (unsigned long)sp < end && n < 240; sp++) {
-				unsigned long v = *sp;
+				unsigned long v;
+				/* A stack ends at a guard page under XNU's CR3: a plain read past the live page oopsed Linux. Check each
+				 * page in the live page tables before touching it; stop at the first unmapped one. */
+				if ((sp == first || !((unsigned long)sp & 0xfff)) && !x86_va_mapped((unsigned long)sp)) {
+					logkv("xnu: stack scan stopped (unmapped) at", (unsigned long)sp);
+					break;
+				}
+				v = *sp;
 				if (v >= 0xffffff8000100000ul + xnu_slide_dbg && v < 0xffffff8000100000ul + xnu_slide_dbg + 0x5000000ul) { logkv("xnu: stk", v); n++; }
 			}
 		}
