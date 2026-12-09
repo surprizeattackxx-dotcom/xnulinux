@@ -95,7 +95,10 @@ mac-cc -dynamiclib -o stubs/F/IOKit.framework/IOKit "$HERE/stubs/IOKit.c" \
 	-install_name /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit -current_version 275 -compatibility_version 1
 mac-cc -O2 -Wall -o out/l64hid "$HERE/l64hid.c" -Wl,-F,"$W/stubs/F" -framework IOKit -framework CoreFoundation
 
-for f in out/dash out/toybox out/l64tools out/l64hid; do
+# ---------------------------------------------------------------- ripatch (Apple RIDIFF10 image patches, e.g. the system cryptex)
+mac-cc -O2 -Wall -o out/ripatch "$HERE/ripatch.c"
+
+for f in out/dash out/toybox out/l64tools out/l64hid out/ripatch; do
 	printf '%-14s %8d bytes  needs: %s\n' "$(basename "$f")" "$(stat -c %s "$f")" \
 		"$("$W/llvm/bin/llvm-objdump" --macho --dylibs-used "$f" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')"
 done

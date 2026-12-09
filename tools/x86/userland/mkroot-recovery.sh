@@ -21,7 +21,7 @@ S=$W/root-recovery
 
 [ -x "$R/sbin/launchd" ] || { echo "no recovery tree at $R"; exit 1; }
 [ -f "$SYSKC" ] || { echo "no $SYSKC (tools/x86/kcpageable.py)"; exit 1; }
-for f in dash toybox l64tools l64hid toybox.list; do [ -f "$W/out/$f" ] || { echo "missing $W/out/$f (run build-userland.sh)"; exit 1; }; done
+for f in dash toybox l64tools l64hid ripatch toybox.list; do [ -f "$W/out/$f" ] || { echo "missing $W/out/$f (run build-userland.sh)"; exit 1; }; done
 if [ -e "$S" ]; then mv "$S" "$S.old.$$"; echo "previous tree moved to $S.old.$$ (delete it yourself)"; fi
 mkdir -p "$S"
 # everything but the hidden HFS+ hard-link store (the links themselves are already resolved); tar keeps hard links
@@ -43,6 +43,7 @@ put "$W/out/l64tools" usr/bin/l64tools
 for t in fputest ctty; do [ -e "$S/usr/bin/$t" ] || ln -s l64tools "$S/usr/bin/$t"; done
 [ -e "$S/bin/sync" ] || ln -s ../usr/bin/l64tools "$S/bin/sync"
 put "$W/out/l64hid" usr/libexec/l64hid
+put "$W/out/ripatch" usr/bin/ripatch
 n=0
 while read -r p; do
 	name=${p##*/}
