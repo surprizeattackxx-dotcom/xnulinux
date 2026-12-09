@@ -9,5 +9,6 @@ if [ -n "$KFILE" ]; then cp "$KFILE" root/firmware/kernel.development; fi
 if [ "${KC:-0}" = 1 ]; then python3 '/home/deck/Documents/Default Project/xnulinux/tools/x86/mkfileset.py' root/firmware/kernel.development root/firmware/kernel.development.kc && mv root/firmware/kernel.development.kc root/firmware/kernel.development; fi
 if [ -n "$RAMDISK" ]; then cp "$RAMDISK" root/firmware/ramdisk.img; fi
 if [ -n "$XPARAMS" ]; then printf '%s\n' "$XPARAMS" > root/params; else rm -f root/params; fi
+if [ -n "$NOISE" ]; then touch root/noise; else rm -f root/noise; fi
 (cd root && find . | cpio -o -H newc --quiet | gzip -1 > ../initrd.gz)
 ls -l initrd.gz

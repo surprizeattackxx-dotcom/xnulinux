@@ -39,6 +39,11 @@ struct xnu_world {
 	unsigned long long xnu_cr0;
 	/* XCR0 of each world: XNU enables its own XSAVE feature set; a mismatch makes Linux's xrstors #GP */
 	unsigned long long linux_xcr0, xnu_xcr0;
+	/*
+	 * XNU's live FPU/vector state across an upcall: a 64-byte aligned XSAVE area and whether the current upcall saved
+	 * into it (x86 XNU keeps a running thread's registers live until it switches threads; Linux code reuses them).
+	 */
+	unsigned long long xnu_fpu_area, xnu_fpu_live;
 };
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_rbx) == 0, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_gs_base) == 56, "x86 world layout");
@@ -64,7 +69,9 @@ _Static_assert(__builtin_offsetof(struct xnu_world, xnu_fsbase) == 448, "x86 wor
 _Static_assert(__builtin_offsetof(struct xnu_world, host_stack_top) == 456, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, xnu_cr0) == 464, "x86 world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_xcr0) == 472, "x86 world layout");
-_Static_assert(sizeof(struct xnu_world) == 496, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_fpu_area) == 488, "x86 world layout");
+_Static_assert(__builtin_offsetof(struct xnu_world, xnu_fpu_live) == 496, "x86 world layout");
+_Static_assert(sizeof(struct xnu_world) == 512, "x86 world layout");
 #else
 struct xnu_world {
 	unsigned long long linux_regs[14];	/* 0: x19..x28, x29, x30, sp, irq cookie */

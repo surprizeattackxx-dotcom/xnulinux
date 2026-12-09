@@ -61,6 +61,8 @@
 #define W_XCR0 464
 #define W_LXCR0 472
 #define W_XXCR0 480
+#define W_XFPU 488
+#define W_XFPUL 496
 #define MSR_S_CET 0x6a2
 
 #define MSR_GS_BASE 0xc0000101
@@ -474,6 +476,26 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 	movq	%cr0, %r9
 	movq	%r9, W_XCR0(%r8)
 	SAVE_XCR0 W_XXCR0
+	/*
+	 * XNU's live FPU/vector registers belong to the thread that was running: x86 XNU saves them only when it switches
+	 * threads. The hook's Linux code reuses them (replayed interrupts, SIMD in softirqs, other tasks run by a yield or
+	 * an idle sleep), so keep them in the world's XSAVE area across EVERY upcall, saved and restored with XNU's XCR0
+	 * loaded, whatever CR0.TS says (skipping when TS was set still let corruption through). XSAVE needs TS clear;
+	 * XNU's CR0, TS included, is put back after the XRSTOR on the way out.
+	 */
+	movq	$0, W_XFPUL(%r8)
+	movq	W_XFPU(%r8), %rcx
+	testq	%rcx, %rcx
+	jz	7f
+	clts
+	movq	$0, 512(%rcx)			/* XSTATE_BV: XSAVE leaves bits outside the mask as they were, and an */
+						/* early upcall (XNU still on Linux's XCR0, with PKRU) would make XRSTOR #GP */
+	movq	W_XXCR0(%r8), %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xsave64	(%rcx)
+	movq	$1, W_XFPUL(%r8)
+7:
 	SAVE_SEGS W_XCS W_XSS W_XDS W_XES W_XFSB
 	sidt	W_XIDT(%r8)
 	sgdt	W_XGDT(%r8)
@@ -528,9 +550,17 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 
 	/* Resume XNU with exactly the machine state it left with. */
 	LOAD_CR34 W_XCR3 W_XCR4
+	LOAD_XCR0 W_XXCR0
+	cmpq	$0, W_XFPUL(%r8)		/* XNU's vector state, as the upcall found it (CR0.TS is clear here) */
+	je	8f
+	movq	W_XFPU(%r8), %rcx
+	movq	W_XXCR0(%r8), %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xrstor64 (%rcx)
+8:
 	movq	W_XCR0(%r8), %r9
 	movq	%r9, %cr0
-	LOAD_XCR0 W_XXCR0
 	DBGC 69
 	IBT_OFF
 	lidt	W_XIDT(%r8)

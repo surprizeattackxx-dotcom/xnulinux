@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <termios.h>
+#include <sched.h>
 
 /* Guest-only init for the QEMU test VM: loads fki.ko then xnu.ko and powers the guest off. */
 static int load(const char *path, const char *args)
@@ -67,6 +68,27 @@ static void console_forwarder(const char *params)
 	}
 }
 
+
+/*
+ * /noise in the initramfs: start two Linux processes that keep their own SSE/AVX state busy (and yield often), so
+ * whenever XNU lets Linux schedule, another task's vector state gets loaded on that CPU. fputest in the guest then
+ * shows whether XNU's user vector state survives that.
+ */
+static void start_noise(void)
+{
+	if (access("/noise", F_OK) != 0) return;
+	for (int k = 0; k < 2; k++) {
+		pid_t pid = fork();
+		if (pid != 0) { if (pid > 0) printf("INIT: FPU noise process %d\n", (int)pid); continue; }
+		volatile double acc = 1.0 + k;
+		for (unsigned long i = 0;; i++) {
+			acc = acc * 1.0000001 + 0.5;
+			if (acc > 1e12) acc = 1.0 + k;
+			if ((i & 0xfffff) == 0) sched_yield();
+		}
+	}
+}
+
 int main(void)
 {
 	mount("proc", "/proc", "proc", 0, 0);
@@ -81,6 +103,7 @@ int main(void)
 		FILE *pf = fopen("/params", "r");
 		if (pf) { if (fgets(params, sizeof params, pf)) params[strcspn(params, "\n")] = 0; fclose(pf); printf("INIT: params from /params\n"); }
 		console_forwarder(params);
+		start_noise();
 		load("/mods/xnu.ko", params);
 	}
 	printf("INIT: xnu.ko returned, guest survived\n");

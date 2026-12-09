@@ -272,6 +272,9 @@ static struct fki_region x86_hostmap;		/* XNU copies Linux's kernel-half PML4 sl
  * map of its DRAM block (2 MiB pages, low half) plus Linux's kernel half (the module, the stack and the XNU window all
  * stay reachable). XNU replaces it with its own tables, and the world switch saves/restores whichever CR3 it is using.
  */
+static void *xnu_fpu_raw;	/* kzalloc block holding xnu_W.xnu_fpu_area */
+static int fpu_keep = 1;	/* keep XNU's live vector state across upcalls (0: the old behaviour, for A/B tests) */
+module_param(fpu_keep, int, 0444);
 static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
 {
 	unsigned long long *pml4, *pdpt, *lin;
@@ -318,6 +321,19 @@ static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
 		if (!hs) return -ENOMEM;
 		xnu_W.host_stack_top = ((u64_t)(unsigned long)hs + 16384) & ~15ULL;
 	}
+	{
+		/* XSAVE area for XNU's live vector state across upcalls: sized for every feature the CPU has (CPUID 0xD.0 ECX),
+		 * whatever XCR0 XNU picks; zeroed (XRSTOR checks the header); 64-byte aligned */
+		unsigned int eax = 0xd, ebx, ecx = 0, edx;
+
+		asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+		if (fpu_keep) {
+			xnu_fpu_raw = kzalloc((ecx > 4096 ? ecx : 4096) + 64, GFP_KERNEL);
+			if (!xnu_fpu_raw) return -ENOMEM;
+			xnu_W.xnu_fpu_area = ((u64_t)(unsigned long)xnu_fpu_raw + 63) & ~63ULL;
+			logkv("xnu: XSAVE area for XNU vector state, bytes", (u64_t)(ecx > 4096 ? ecx : 4096));
+		}
+	}
 	xnu_W.xnu_cr3 = x86_bs_pml4.pa;				/* the world switch loads this for the first entry */
 	/*
 	 * Linux runs with CR4.UMIP; a Mac never does, and macOS userspace executes SIDT to read its CPU number (libmalloc
@@ -330,6 +346,10 @@ static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
 static void free_x86_bootstrap_cr3(void)
 {
 	int i;
+
+	xnu_W.xnu_fpu_area = 0;
+	kfree(xnu_fpu_raw);
+	xnu_fpu_raw = NULL;
 
 	for (i = 0; i < 4; i++) if (x86_bs_pd[i].va) fki_contig_free(&x86_bs_pd[i]);
 	if (x86_bs_pdpt.va) fki_contig_free(&x86_bs_pdpt);
@@ -928,6 +948,38 @@ static void x86_replay_vector(unsigned long v)
 	}
 }
 #endif
+#ifdef CONFIG_X86_64
+/* debugging the XSAVE area kept across upcalls: what XRSTOR checks (XSTATE_BV within XCR0, header bytes 520..575 zero,
+ * MXCSR reserved bits clear); logs the first few bad states with where they were seen */
+static void fpu_area_check(const char *when, unsigned long call)
+{
+	static int told;
+	const unsigned char *a = (const unsigned char *)(unsigned long)xnu_W.xnu_fpu_area;
+	u64_t bv;
+	unsigned int mx;
+	int i, bad = 0;
+
+	if (!a || !xnu_W.xnu_fpu_live || told >= 6)
+		return;
+	bv = *(const u64_t *)(a + 512);
+	mx = *(const unsigned int *)(a + 24);
+	for (i = 520; i < 576; i++)
+		if (a[i]) bad |= 1;
+	if (bv & ~xnu_W.xnu_xcr0) bad |= 2;
+	if (mx & 0xffff0000u) bad |= 4;
+	if (!bad)
+		return;
+	told++;
+	logs(when);
+	logkv("xnu:   fpu area bad bits", (u64_t)bad);
+	logkv("xnu:   call", call);
+	logkv("xnu:   XSTATE_BV", bv);
+	logkv("xnu:   XCOMP_BV", *(const u64_t *)(a + 520));
+	logkv("xnu:   header 528", *(const u64_t *)(a + 528));
+	logkv("xnu:   MXCSR", mx);
+	logkv("xnu:   xnu xcr0", xnu_W.xnu_xcr0);
+}
+#endif
 /* each CPU's host calls so far, the last one's number, and whether it is inside one: the monitor's silent-CPU check */
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS], last_call_slot[LINUX64_CPU_SLOTS];
 static volatile int in_call_slot[LINUX64_CPU_SLOTS];
@@ -960,7 +1012,13 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	}
 	u64_t t0 = fki_counter();
 	in_call_slot[in_s] = 1;
+#ifdef CONFIG_X86_64
+	fpu_area_check("xnu: XSAVE area bad right after the upcall's XSAVE", call);
+#endif
 	long r = xnu_hook_body(call, a1, a2);
+#ifdef CONFIG_X86_64
+	fpu_area_check("xnu: XSAVE area bad after the hook ran", call);
+#endif
 	in_call_slot[in_s] = 0;
 	acct_add(call, fki_counter() - t0);
 	if (!r) in_xnu = 1;

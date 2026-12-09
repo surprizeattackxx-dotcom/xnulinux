@@ -62,6 +62,7 @@ static void hc_call_body(void *p)
 		goto out;
 	}
 	preempt_disable(); local_irq_disable();
+	fki_foreign_mm();
 	memcpy(hc_buf, c->req, c->len);		/* the foreign kernel's memory: read with interrupts off */
 	local_irq_enable(); preempt_enable();
 	spin_lock(&hc_lock);
@@ -89,6 +90,7 @@ static void hc_call_body(void *p)
 	if (r >= 0) {
 		unsigned long n = min_t(unsigned long, hc_len, c->max);
 		preempt_disable(); local_irq_disable();
+		fki_foreign_mm();
 		memcpy(c->reply, hc_buf, n);
 		local_irq_enable(); preempt_enable();
 		r = hc_len > c->max ? -EMSGSIZE : (long)n;

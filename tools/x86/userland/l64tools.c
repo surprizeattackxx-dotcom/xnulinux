@@ -1,6 +1,6 @@
 /*
  * l64tools: tiny ps(1) and sysctl(8) for the hosted XNU's minimal root (the Apple update ramdisk has neither).
- * Multi-call: behaves as `ps`, `sysctl` or `ctty` by argv[0] basename (or `l64tools ps ...`).
+ * Multi-call: behaves as `ps`, `sysctl`, `ctty` or `fputest` by argv[0] basename (or `l64tools ps ...`).
  *
  *   ps                       pid ppid uid stat command, for every process (KERN_PROC_ALL)
  *   sysctl NAME...           print NAME = value (strings, integers, kern.boottime-style timevals, raw hex otherwise)
@@ -8,6 +8,7 @@
  *   sysctl -n NAME           value only
  *   sysctl -w NAME=VALUE     set an integer or string sysctl
  *   ctty CMD [ARG...]        make stdin's terminal this session's controlling tty (job control, ^C), then exec CMD
+ *   fputest [SECONDS]        check that a spinning thread's ymm/MXCSR state survives interrupts (exit 1 if not)
  */
 #include <errno.h>
 #include <libgen.h>
@@ -269,6 +270,82 @@ static int do_sysctl(int argc, char **argv)
 	return rc;
 }
 
+/* ------------------------------------------------------------------ fputest */
+/*
+ * fputest [SECONDS]: load ymm0-15 and MXCSR with known values, spin with integer instructions only (host interrupts
+ * land meanwhile), store them back and compare. Any difference means the vector state of a running user thread was
+ * not preserved across something the kernel (or the host under it) did. Exit status 1 when anything was corrupted.
+ */
+__attribute__((target("avx2"), noinline))
+static unsigned fpu_round(const unsigned char *in, unsigned char *out, unsigned long spins, unsigned mxcsr_in)
+{
+	unsigned mxcsr_out = 0, saved;
+	__asm__ volatile(
+		"stmxcsr %[saved]\n\t"
+		"ldmxcsr %[mi]\n\t"
+		"vmovdqu   0(%[in]), %%ymm0\n\t"  "vmovdqu  32(%[in]), %%ymm1\n\t"
+		"vmovdqu  64(%[in]), %%ymm2\n\t"  "vmovdqu  96(%[in]), %%ymm3\n\t"
+		"vmovdqu 128(%[in]), %%ymm4\n\t"  "vmovdqu 160(%[in]), %%ymm5\n\t"
+		"vmovdqu 192(%[in]), %%ymm6\n\t"  "vmovdqu 224(%[in]), %%ymm7\n\t"
+		"vmovdqu 256(%[in]), %%ymm8\n\t"  "vmovdqu 288(%[in]), %%ymm9\n\t"
+		"vmovdqu 320(%[in]), %%ymm10\n\t" "vmovdqu 352(%[in]), %%ymm11\n\t"
+		"vmovdqu 384(%[in]), %%ymm12\n\t" "vmovdqu 416(%[in]), %%ymm13\n\t"
+		"vmovdqu 448(%[in]), %%ymm14\n\t" "vmovdqu 480(%[in]), %%ymm15\n\t"
+		"1: dec %[n]\n\t"
+		"jnz 1b\n\t"
+		"vmovdqu %%ymm0,    0(%[out])\n\t" "vmovdqu %%ymm1,   32(%[out])\n\t"
+		"vmovdqu %%ymm2,   64(%[out])\n\t" "vmovdqu %%ymm3,   96(%[out])\n\t"
+		"vmovdqu %%ymm4,  128(%[out])\n\t" "vmovdqu %%ymm5,  160(%[out])\n\t"
+		"vmovdqu %%ymm6,  192(%[out])\n\t" "vmovdqu %%ymm7,  224(%[out])\n\t"
+		"vmovdqu %%ymm8,  256(%[out])\n\t" "vmovdqu %%ymm9,  288(%[out])\n\t"
+		"vmovdqu %%ymm10, 320(%[out])\n\t" "vmovdqu %%ymm11, 352(%[out])\n\t"
+		"vmovdqu %%ymm12, 384(%[out])\n\t" "vmovdqu %%ymm13, 416(%[out])\n\t"
+		"vmovdqu %%ymm14, 448(%[out])\n\t" "vmovdqu %%ymm15, 480(%[out])\n\t"
+		"stmxcsr %[mo]\n\t"
+		"ldmxcsr %[saved]\n\t"
+		"vzeroupper\n\t"
+		: [n] "+r"(spins), [mo] "=m"(mxcsr_out), [saved] "=m"(saved)
+		: [in] "r"(in), [out] "r"(out), [mi] "m"(mxcsr_in)
+		: "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+		  "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+	return mxcsr_out;
+}
+
+static int do_fputest(int argc, char **argv)
+{
+	int seconds = argc > 1 ? atoi(argv[1]) : 10;
+	unsigned char in[512], out[512];
+	unsigned long rounds = 0, bad = 0, badmx = 0;
+	const unsigned mx = 0x7f80 | 0x6000;	/* all exceptions masked, round toward zero (not the 0x1f80 default) */
+	time_t end = time(NULL) + (seconds > 0 ? seconds : 10);
+	uint64_t x = 0x9e3779b97f4a7c15ULL ^ (uint64_t)getpid();
+
+	while (time(NULL) < end) {
+		for (int i = 0; i < 512; i += 8) {
+			x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+			memcpy(in + i, &x, 8);
+		}
+		memset(out, 0, sizeof(out));
+		unsigned mo = fpu_round(in, out, 3000000, mx);
+		rounds++;
+		if (mo != mx) {
+			if (!badmx++) printf("fputest: round %lu MXCSR %#x, expected %#x\n", rounds, mo, mx);
+		}
+		if (memcmp(in, out, 512)) {
+			if (!bad++) {
+				for (int r = 0; r < 16; r++)
+					if (memcmp(in + 32 * r, out + 32 * r, 32)) {
+						printf("fputest: round %lu ymm%d differs (first of possibly several)\n", rounds, r);
+						break;
+					}
+			}
+		}
+	}
+	printf("fputest: %lu rounds in %ds, %lu with corrupted ymm registers, %lu with corrupted MXCSR\n", rounds, seconds,
+	    bad, badmx);
+	return (bad || badmx) ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ ctty */
 static int do_ctty(int argc, char **argv)
 {
@@ -294,6 +371,7 @@ int main(int argc, char **argv)
 	if (!strcmp(me, "ps")) return do_ps();
 	if (!strcmp(me, "sysctl")) return do_sysctl(argc, argv);
 	if (!strcmp(me, "ctty")) return do_ctty(argc, argv);
-	fprintf(stderr, "l64tools: run as ps, sysctl or ctty\n");
+	if (!strcmp(me, "fputest")) return do_fputest(argc, argv);
+	fprintf(stderr, "l64tools: run as ps, sysctl, ctty or fputest\n");
 	return 2;
 }

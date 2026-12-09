@@ -25,6 +25,7 @@ install -m 0755 "$W/out/l64tools" "$S/usr/bin/l64tools"
 ln -sfn ../usr/bin/l64tools "$S/bin/ps"
 ln -sfn ../bin/l64tools "$S/usr/sbin/sysctl"
 ln -sfn l64tools "$S/usr/bin/ctty"
+ln -sfn l64tools "$S/usr/bin/fputest"
 # toybox applets, at toybox's own paths, never over a tool the ramdisk already has (in any of the PATH directories)
 n=0
 while read -r p; do

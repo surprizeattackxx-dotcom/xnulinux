@@ -891,6 +891,38 @@ asm(
 void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);	/* x0 = fn, x1 = arg, x2 = stack top */
 #endif
 
+#ifdef CONFIG_X86_64
+/*
+ * x86: a hook runs on the foreign kernel's page tables (Linux's kernel half grafted in), so it can follow the foreign
+ * kernel's pointers. A context switch inside the hook (the body sleeps, or is preempted while it lets preemption on)
+ * brings this task back on its OWN mm: CR3 is then Linux's and every foreign pointer faults (seen as an oops writing a
+ * CONSOLE_READ result once other Linux processes competed for the CPU). fki_linux_runs records the hook's CR3; bodies
+ * call fki_foreign_mm() with interrupts and preemption off before touching foreign memory after anything that can
+ * sleep, and fki_linux_runs reloads it before returning. The run is bound to one CPU, so a per-CPU slot is enough.
+ */
+static DEFINE_PER_CPU(unsigned long, fki_hook_cr3);
+
+static __always_inline unsigned long fki_cr3_raw(void)
+{
+	unsigned long v;
+
+	asm volatile("mov %%cr3, %0" : "=r"(v) : : "memory");
+	return v;
+}
+
+void fki_foreign_mm(void)
+{
+	unsigned long want = this_cpu_read(fki_hook_cr3);
+
+	if (want && fki_cr3_raw() != want)
+		asm volatile("mov %0, %%cr3" : : "r"(want) : "memory");
+}
+#else
+void fki_foreign_mm(void)
+{
+}
+#endif
+
 static void fki_linux_runs_body(void (*fn)(void *), void *arg);
 
 /*
@@ -926,8 +958,12 @@ static void fki_linux_runs(void (*fn)(void *), void *arg)
 	fki_linux_runs_body(fki_runs_then_forget, &r);
 	write_sysreg(daif, daif);
 #else
+	unsigned long cr3 = fki_cr3_raw();
+
 	local_save_flags(flags);
+	this_cpu_write(fki_hook_cr3, cr3);
 	fki_linux_runs_body(fki_runs_then_forget, &r);
+	fki_foreign_mm();	/* interrupts and preemption are off again: back on the hook's (foreign) page tables */
 	local_irq_restore(flags);
 #endif
 }
@@ -1320,6 +1356,7 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 
 		if (write) {
 			preempt_disable(); local_irq_disable();
+			fki_foreign_mm();
 			memcpy(bounce, (char *)buf + done, n);
 			local_irq_enable(); preempt_enable();
 			r = kernel_write(f, bounce, n, &pos);
@@ -1327,6 +1364,7 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 			r = kernel_read(f, bounce, n, &pos);
 			if (r > 0) {
 				preempt_disable(); local_irq_disable();
+				fki_foreign_mm();
 				memcpy((char *)buf + done, bounce, r);
 				local_irq_enable(); preempt_enable();
 			}

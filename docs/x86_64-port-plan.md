@@ -864,3 +864,24 @@ The update ramdisk has no shell, and its launchd runs the updater (ramrod), whic
   date (real UTC), ps (kernel_task, launchd, syslogd, sh, ps), sysctl, mount -uw / (root writable, RAM only), files
   written and read back, ^C on `sleep 100` -> status 130. No panics.
 - Known: the idle VM holds one host core at 100%; the root has 26 MB free; no networking, no storage beyond md0.
+
+### 2026-12-08 (night): FPU state across host calls, hook CR3 after a sleep, idle CPU burn
+
+Found by running Linux FPU-busy "noise" processes in the guest (`NOISE=1`, `/noise` in the initramfs) while
+`fputest` (l64tools: ymm0-15 + non-default MXCSR, integer spin, compare) runs in XNU.
+
+- Hook CR3: a hook that sleeps or is preempted returns on its task's own mm, so XNU pointers fault (guest oops writing a
+  CONSOLE_READ result). fki now records the hook's CR3 in `fki_linux_runs` and reloads it (`fki_foreign_mm`, irqs and
+  preemption off) before foreign memory is touched after anything that can schedule (file bounce copy, host-call
+  request/reply, and on the way out of every `fki_linux_runs`).
+- XNU's live vector state: x86 XNU keeps a running user thread's registers live through interrupts (unlike ARM64, which
+  saves on every exception). The upcall stub now XSAVEs them with XNU's XCR0 into a per-world area on every upcall
+  (clts first; XSTATE_BV zeroed first because early upcalls ran with Linux's XCR0 incl. PKRU and left a stale bit that
+  made XRSTOR #GP) and XRSTORs before XNU's CR0 is put back. Skipping the save when CR0.TS was set still let bursts
+  through. Module param `fpu_keep=0` restores the old behaviour for A/B tests.
+  Result with noise: before, 4 ymm / 10-24 MXCSR corruptions per 20 s; after, 8 x 30 s (about 380k rounds) clean;
+  control run with fpu_keep=0 in the same session still corrupted.
+- Idle: the hosted `machine_idle` divided the next-deadline delta by 1000, but x86 mach_absolute_time is already ns, so
+  every idle sleep was 1000x too short (~10k upcalls/s, one host core at 100%). Now: ~110 idle upcalls/s, QEMU ~5% CPU
+  at an idle prompt, boot to prompt unchanged (~41 s), console echo round trip ~55 ms.
+- `tools/x86/vmtest/fpu-soak.sh LABEL N SECS [params]` repeats the fputest soak on a fresh VM.
