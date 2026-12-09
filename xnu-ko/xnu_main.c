@@ -1610,8 +1610,14 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		adt_node(&a, 2, 1);				/* /efi */
 		adt_prop_str(&a, "name", "efi");
 		adt_prop_str(&a, "firmware-abi", "EFI64");
-		adt_node(&a, 4, 0);				/* /efi/platform */
+		adt_node(&a, 5, 0);				/* /efi/platform */
 		adt_prop_str(&a, "name", "platform");
+		{	/* system-id: XNU derives IOPlatformUUID from it (publishPlatformUUIDAndSerial). Without it gethostuuid() waits for
+			 * a UUID that never comes: trustd blocked there and kernelmanagerd behind it, ~2 min before the System KC loaded */
+			static const unsigned char system_id[16] = { 'x', 'n', 'u', 'l', 'i', 'n', 'u', 'x', '-', 'h', 'o', 's', 't', 'e', 'd', '1' };
+
+			adt_prop(&a, "system-id", system_id, sizeof(system_id));
+		}
 		adt_prop_u64(&a, "FSBFrequency", 100000000ULL);
 		adt_prop_u64(&a, "TSCFrequency", tsc_hz);
 		adt_prop_u64(&a, "CPUFrequency", tsc_hz);

@@ -855,6 +855,8 @@ PLATFORM_START_TAIL = (MARK +
      "\t * finds NVRAM (kernelmanagerd exits without it) */\n"
      "\tif (linux64_hook) {\n"
      "\t\tpublishNVRAM();\n"
+     "\t\tpublishPlatformUUIDAndSerial();\t/* x86: a Mac's EFI NVRAM driver does it (registerNVRAMController); without it\n"
+     "\t\t\t\t\t\t * gethostuuid() blocks, and trustd + kernelmanagerd with it, ~2 min */\n"
      "\t}\n"
      "\tregisterService();\n"
      "\tif (linux64_hook) {\n"
