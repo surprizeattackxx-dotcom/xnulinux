@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- xnulinux: keyboard and pointer for the hosted macOS (l64hid: IOHIDUserDevices fed from kern.l64_input) -->
+	<key>Label</key>
+	<string>com.xnulinux.hid</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/l64hid</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardErrorPath</key>
+	<string>/var/log/l64hid.log</string>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>EnablePressuredExit</key>
+	<false/>
+</dict>
+</plist>

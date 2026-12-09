@@ -3,7 +3,7 @@
 # Talk to it with:  python3 xnucons.py live          (interactive, Ctrl-] quits)
 #                   python3 xnucons.py run 'uname -a' 'ls /'
 # Stop it with:     kill $(cat qemu.pid)
-# Env: FB=1 (display: frames to vmtest/fb.raw, fbshot.py -> PNG; FB_W/FB_H), KC_FILE (kernel collection, default ../tahoe/kc_real.kc), HOSTDISK=IMG boots the root from that image file (writable, persistent) instead of a RAM copy. XEXTRA (extra xnu.ko params, e.g. fpu_keep=0), NOISE=1 starts two FPU-busy Linux processes in the guest (for fputest). SHELL_ROOT (root image, default ../tahoe/ramdisk-shell.img; not RAMDISK, which older iteration shells export), RAM_MB (XNU memory, default 256), BOOTARGS (default "rd=md0 -v").
+# Env: GUI=1 (VNC screen + keyboard/mouse: xnuview.py), FB=1 (display: frames to vmtest/fb.raw, fbshot.py -> PNG; FB_W/FB_H), KC_FILE (kernel collection, default ../tahoe/kc_real.kc), HOSTDISK=IMG boots the root from that image file (writable, persistent) instead of a RAM copy. XEXTRA (extra xnu.ko params, e.g. fpu_keep=0), NOISE=1 starts two FPU-busy Linux processes in the guest (for fputest). SHELL_ROOT (root image, default ../tahoe/ramdisk-shell.img; not RAMDISK, which older iteration shells export), RAM_MB (XNU memory, default 256), BOOTARGS (default "rd=md0 -v").
 cd /home/deck/xnulinux-build || exit 1
 [ -f "vmtest/${KC_FILE:-../tahoe/kc_real.kc}" ] || [ -f tahoe/kc_real.kc ] || { echo "no kernel collection"; exit 1; }
 ./sync.sh || exit 1
@@ -31,6 +31,15 @@ if [ -n "$FB" ]; then
 	export QEXTRA
 	FBDEV=/dev/vda; [ -n "$HOSTDISK" ] && FBDEV=/dev/vdb
 	XEXTRA="${XEXTRA:+$XEXTRA }fb_width=$FBW fb_height=$FBH fb_dump=$FBDEV fb_dump_ms=1000"
+fi
+if [ -n "$GUI" ]; then
+	# a screen and input: the framebuffer on QEMU's std VGA (xnu.ko fb_vga), shown over VNC at 127.0.0.1:5905 (xnuview.py);
+	# the VNC client's keys and pointer reach QEMU's USB keyboard and tablet, guest init forwards them to xnu.ko's input_in,
+	# and l64hid in the guest macOS turns them into HID events
+	export QDISPLAY="-vnc 127.0.0.1:5"
+	QEXTRA="$QEXTRA -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0"
+	export QEXTRA
+	XEXTRA="${XEXTRA:+$XEXTRA }fb_width=${FB_W:-1280} fb_height=${FB_H:-800} fb_vga=1 input_in=/input_in"
 fi
 KFILE=${KC_FILE:-../tahoe/kc_real.kc} KC=0 RAMDISK=$ROOTRD \
 XPARAMS="mode=2 image=kernel.development $ROOTP ram_mb=${RAM_MB:-256} cpus=1 kmax=0 idle_max=0 assert_fatal=1 monitor_cpu=-1 console_in=/console_in ${XEXTRA:+$XEXTRA }bootargs=\"${BOOTARGS:-rd=md0 -v}\"" \

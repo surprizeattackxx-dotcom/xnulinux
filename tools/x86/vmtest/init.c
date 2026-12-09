@@ -4,10 +4,14 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/reboot.h>
+#include <sys/ioctl.h>
 #include <string.h>
 #include <stdlib.h>
 #include <termios.h>
 #include <sched.h>
+#include <poll.h>
+#include <stdint.h>
+#include <linux/input.h>
 
 /* Guest-only init for the QEMU test VM: loads fki.ko then xnu.ko and powers the guest off. */
 static int load(const char *path, const char *args)
@@ -70,6 +74,65 @@ static void console_forwarder(const char *params)
 
 
 /*
+ * input_in=<path> in the xnu.ko params: forward every Linux input device (QEMU's usb-kbd and usb-tablet behind its xHCI:
+ * the VNC client's keys and pointer) into that file as 8-byte {u16 type, u16 code, s32 value} records, which xnu.ko serves
+ * to XNU (LINUX64_CALL_INPUT_READ; l64hid in the guest macOS reads them with sysctl kern.l64_input). New devices (USB
+ * enumerates after boot) are picked up within a second.
+ */
+static void input_forwarder(const char *params)
+{
+	const char *p = strstr(params, "input_in=");
+	char path[256];
+	size_t n = 0;
+
+	if (!p) return;
+	for (p += 9; *p && *p != ' ' && n < sizeof(path) - 1; ) path[n++] = *p++;
+	path[n] = 0;
+	int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+	if (out < 0) { printf("INIT: input_in %s: open failed\n", path); return; }
+	pid_t pid = fork();
+	if (pid != 0) {
+		close(out);
+		if (pid > 0) printf("INIT: input: /dev/input/event* -> %s (pid %d)\n", path, (int)pid);
+		return;
+	}
+	struct pollfd fds[32];
+	int nfds = 0, seen[32] = {0};
+	for (unsigned tick = 0;; tick++) {
+		if (tick % 5 == 0) {
+			for (int i = 0; i < 32 && nfds < 32; i++) {
+				char dev[64];
+				if (seen[i]) continue;
+				snprintf(dev, sizeof(dev), "/dev/input/event%d", i);
+				int fd = open(dev, O_RDONLY | O_NONBLOCK);
+				if (fd < 0) continue;
+				seen[i] = 1;
+				fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++;
+				char name[128] = "?";
+				ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+				printf("INIT: input device %s: %s\n", dev, name);
+			}
+		}
+		if (poll(fds, nfds, 200) <= 0) continue;
+		for (int i = 0; i < nfds; i++) {
+			struct input_event ev[64];
+			if (!(fds[i].revents & POLLIN)) continue;
+			ssize_t r = read(fds[i].fd, ev, sizeof(ev));
+			if (r <= 0) continue;
+			unsigned char rec[64 * 8];
+			size_t m = 0;
+			for (size_t k = 0; k < (size_t)r / sizeof(ev[0]); k++) {
+				uint16_t t = ev[k].type, c = ev[k].code;
+				int32_t v = ev[k].value;
+				if (t != EV_SYN && t != EV_KEY && t != EV_REL && t != EV_ABS) continue;
+				memcpy(rec + m, &t, 2); memcpy(rec + m + 2, &c, 2); memcpy(rec + m + 4, &v, 4); m += 8;
+			}
+			if (m && write(out, rec, m) < 0) _exit(1);
+		}
+	}
+}
+
+/*
  * /noise in the initramfs: start two Linux processes that keep their own SSE/AVX state busy (and yield often), so
  * whenever XNU lets Linux schedule, another task's vector state gets loaded on that CPU. fputest in the guest then
  * shows whether XNU's user vector state survives that.
@@ -103,6 +166,7 @@ int main(void)
 		FILE *pf = fopen("/params", "r");
 		if (pf) { if (fgets(params, sizeof params, pf)) params[strcspn(params, "\n")] = 0; fclose(pf); printf("INIT: params from /params\n"); }
 		console_forwarder(params);
+		input_forwarder(params);
 		start_noise();
 		{	/* fb_dump on a raw virtio disk (run-shell.sh FB=1): write dirty pages back within ~1 s, so the host sees fresh frames */
 			FILE *v = fopen("/proc/sys/vm/dirty_expire_centisecs", "w");

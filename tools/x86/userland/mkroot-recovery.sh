@@ -21,7 +21,7 @@ S=$W/root-recovery
 
 [ -x "$R/sbin/launchd" ] || { echo "no recovery tree at $R"; exit 1; }
 [ -f "$SYSKC" ] || { echo "no $SYSKC (tools/x86/kcpageable.py)"; exit 1; }
-for f in dash toybox l64tools toybox.list; do [ -f "$W/out/$f" ] || { echo "missing $W/out/$f (run build-userland.sh)"; exit 1; }; done
+for f in dash toybox l64tools l64hid toybox.list; do [ -f "$W/out/$f" ] || { echo "missing $W/out/$f (run build-userland.sh)"; exit 1; }; done
 if [ -e "$S" ]; then mv "$S" "$S.old.$$"; echo "previous tree moved to $S.old.$$ (delete it yourself)"; fi
 mkdir -p "$S"
 # everything but the hidden HFS+ hard-link store (the links themselves are already resolved); tar keeps hard links
@@ -42,6 +42,7 @@ put "$W/out/toybox" usr/bin/toybox
 put "$W/out/l64tools" usr/bin/l64tools
 for t in fputest ctty; do [ -e "$S/usr/bin/$t" ] || ln -s l64tools "$S/usr/bin/$t"; done
 [ -e "$S/bin/sync" ] || ln -s ../usr/bin/l64tools "$S/bin/sync"
+put "$W/out/l64hid" usr/libexec/l64hid
 n=0
 while read -r p; do
 	name=${p##*/}
@@ -61,6 +62,9 @@ cp -a "$HERE/overlay/private/." "$S/System/Volumes/Data/private/"
 D=$S/System/Volumes/Data
 chmod 0644 "$S/System/Library/LaunchDaemons/com.xnulinux.console-shell.plist" "$D/private/etc/l64-shrc"
 chmod 0755 "$D/private/etc/l64-console.sh"
+# the desktop: the GUI job (System kernel collection, WindowServer restart, the recovery apps) and l64hid (keyboard, pointer)
+install -m 0644 "$HERE/recovery/com.xnulinux.gui.plist" "$HERE/recovery/com.xnulinux.hid.plist" "$S/System/Library/LaunchDaemons/"
+install -m 0755 "$HERE/recovery/l64-gui.sh" "$D/private/etc/l64-gui.sh"
 mkdir -p "$D/private/var/root"
 echo "root: $(find "$S" -type f | wc -l) files, $(du -sh "$S" | cut -f1), $n toybox applets linked"
 

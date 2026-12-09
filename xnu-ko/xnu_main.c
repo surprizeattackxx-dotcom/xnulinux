@@ -14,6 +14,8 @@
 #ifdef CONFIG_X86_64
 #include <asm/tsc.h>
 #include <asm/io.h>
+#include <linux/pci.h>
+#include <linux/vmalloc.h>
 #include <asm/special_insns.h>
 #include <asm/pgtable_types.h>
 #include <asm/msr.h>
@@ -202,6 +204,11 @@ static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
 module_param(fb_dump_ms, int, 0444);
+/* fb_vga=1: show the framebuffer on the VM's display adapter (QEMU's std VGA, PCI 1234:1111, in Bochs VBE mode at
+ * fb_width x fb_height x 32): changed rows are copied to its linear framebuffer every fb_vga_ms. QEMU then shows it (VNC). */
+static int fb_vga, fb_vga_ms = 30;
+module_param(fb_vga, int, 0444);
+module_param(fb_vga_ms, int, 0444);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
@@ -1831,6 +1838,58 @@ static int fb_fn(void *arg)
 	return 0;
 }
 
+static void *vga_thread;
+static void vbe_write(u16 index, u16 value)
+{
+	outw(index, 0x1ce);
+	outw(value, 0x1cf);
+}
+static int vga_fn(void *arg)
+{
+	struct pci_dev *pd = pci_get_device(0x1234, 0x1111, NULL);
+	const unsigned char *src = (const unsigned char *)img.region.va + fb_off;
+	unsigned long row = (unsigned long)fb_width * 4, y;
+	unsigned char *shadow;
+	void __iomem *lfb;
+	u16 cmd;
+
+	(void)arg;
+	if (!pd) { logs("xnu: fb_vga: no QEMU std VGA (PCI 1234:1111)"); return 0; }
+	if (pci_resource_len(pd, 0) < FB_SIZE) { logs("xnu: fb_vga: VGA memory too small (raise -global VGA.vgamem_mb)"); pci_dev_put(pd); return 0; }
+	pci_read_config_word(pd, PCI_COMMAND, &cmd);
+	pci_write_config_word(pd, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_IO);
+	lfb = ioremap_wc(pci_resource_start(pd, 0), FB_SIZE);
+	shadow = vzalloc(FB_SIZE);
+	if (!lfb || !shadow) { logs("xnu: fb_vga: cannot map the VGA memory"); goto out; }
+	vbe_write(4, 0);			/* VBE_DISPI_INDEX_ENABLE: off while setting the mode */
+	vbe_write(1, fb_width);			/* XRES */
+	vbe_write(2, fb_height);		/* YRES */
+	vbe_write(3, 32);			/* BPP */
+	vbe_write(6, fb_width);			/* VIRT_WIDTH */
+	vbe_write(7, fb_height);		/* VIRT_HEIGHT */
+	vbe_write(8, 0);			/* X_OFFSET */
+	vbe_write(9, 0);			/* Y_OFFSET */
+	vbe_write(4, 0x01 | 0x40);		/* ENABLED | LFB_ENABLED */
+	memset_io(lfb, 0, FB_SIZE);
+	logkv("xnu: fb_vga: framebuffer shown on the VM display, width", fb_width);
+	while (!fki_thread_should_stop()) {
+		for (y = 0; y < (unsigned long)fb_height; y++) {
+			const unsigned char *s = src + y * row;
+			unsigned char *sh = shadow + y * row;
+			if (memcmp(s, sh, row)) {
+				memcpy(sh, s, row);
+				memcpy_toio((unsigned char __iomem *)lfb + y * row, sh, row);
+			}
+		}
+		fki_msleep(fb_vga_ms);
+	}
+out:
+	if (shadow) vfree(shadow);
+	if (lfb) iounmap(lfb);
+	pci_dev_put(pd);
+	return 0;
+}
+
 #define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
 
 #ifdef CONFIG_X86_64
@@ -1943,6 +2002,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
 		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (fb_off && fb_vga && fb_vga_ms > 0 && img.region.va)
+			vga_thread = fki_thread_start(vga_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-vga");
 	}
 #ifndef CONFIG_X86_64
 	/* x86: XNU owns its IDT and handles #PF with its own kernel_trap; no Linux fault forwarding. */
@@ -2008,6 +2069,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	fki_thread_stop(monitor);
 	monitor = 0;
 	fki_thread_stop(fb_thread);
+	fki_thread_stop(vga_thread);
 	fb_thread = 0;
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: kernel entry returned (unexpected), r =", (u64_t)r);
 	return 0;

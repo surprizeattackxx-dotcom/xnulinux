@@ -1153,4 +1153,82 @@ edit("bsd/vfs/vfs_subr.c",
      "}\n\n"
      "extern int (*mountroot)(void);\n")
 
+# ------------------------------------------------------------------- input for the GUI: kern.l64_input + l64hid's HID entitlements
+# tools/x86/userland/l64hid (a root daemon of the hosted macOS) makes a keyboard and a tablet with IOHIDUserDevice and feeds
+# them the host's evdev records. It reads them with sysctl kern.l64_input (LINUX64_CALL_INPUT_READ: xnu.ko's input_in file).
+edit("bsd/kern/kern_sysctl.c",
+     "SYSCTL_PROC(_kern, OID_AUTO, sched_stats, CTLFLAG_LOCKED, 0, 0, sysctl_sched_stats, \"-\", \"\");\n",
+     "SYSCTL_PROC(_kern, OID_AUTO, sched_stats, CTLFLAG_LOCKED, 0, 0, sysctl_sched_stats, \"-\", \"\");\n"
+     + MARK +
+     "#include <linux64/linux64.h>\n"
+     "/* the hosted kernel's input events (whole 8-byte Linux evdev records), for l64hid; root only */\n"
+     "static int\n"
+     "sysctl_l64_input SYSCTL_HANDLER_ARGS\n"
+     "{\n"
+     "#pragma unused(oidp, arg1, arg2)\n"
+     "\tchar buf[512];\n"
+     "\n"
+     "\tif (!linux64_hook) {\n"
+     "\t\treturn ENOENT;\n"
+     "\t}\n"
+     "\tif (req->newptr != USER_ADDR_NULL || !kauth_cred_issuser(kauth_cred_get())) {\n"
+     "\t\treturn EPERM;\n"
+     "\t}\n"
+     "\tif (req->oldptr == USER_ADDR_NULL) {\n"
+     "\t\treturn SYSCTL_OUT(req, NULL, sizeof(buf));\n"
+     "\t}\n"
+     "\tstruct linux64_buf_req q = { .buf = buf, .len = MIN(sizeof(buf), req->oldlen) & ~7ULL, .result = 0 };\n"
+     "\tif (q.len) {\n"
+     "\t\tlinux64_call(LINUX64_CALL_INPUT_READ, &q);\n"
+     "\t}\n"
+     "\treturn SYSCTL_OUT(req, buf, q.result > 0 ? (size_t)q.result : 0);\n"
+     "}\n"
+     "SYSCTL_PROC(_kern, OID_AUTO, l64_input, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0,\n"
+     "    sysctl_l64_input, \"S\", \"hosted input events\");\n")
+
+# IOHIDFamily's IOHIDResourceDeviceUserClient wants com.apple.developer.hid.virtual.device (and the user-access-device one);
+# there is no Apple signing here, so the hosted kernel grants exactly those two to a root process named l64hid.
+edit("iokit/bsddev/IOKitBSDInit.cpp",
+     "extern \"C\" boolean_t\nIOTaskHasEntitlement(task_t task, const char *entitlement)\n{\n",
+     MARK +
+     "#include <linux64/linux64.h>\n"
+     "extern \"C\" int proc_getpid(proc_t);\n"
+     "extern \"C\" int proc_suser(proc_t);\n"
+     "extern \"C\" boolean_t linux64_hid_grant(proc_t proc, const char *entitlement);\n"
+     "extern \"C\" boolean_t\n"
+     "linux64_hid_grant(proc_t proc, const char *entitlement)\n"
+     "{\n"
+     "\tchar name[32];\n"
+     "\n"
+     "\tif (!linux64_hook || proc == NULL || entitlement == NULL) {\n"
+     "\t\treturn false;\n"
+     "\t}\n"
+     "\tif (strcmp(entitlement, \"com.apple.developer.hid.virtual.device\") != 0 &&\n"
+     "\t    strcmp(entitlement, \"com.apple.hid.manager.user-access-device\") != 0) {\n"
+     "\t\treturn false;\n"
+     "\t}\n"
+     "\tproc_name(proc_getpid(proc), name, sizeof(name));\n"
+     "\treturn strcmp(name, \"l64hid\") == 0 && proc_suser(proc) == 0;\n"
+     "}\n\n"
+     "extern \"C\" boolean_t\nIOTaskHasEntitlement(task_t task, const char *entitlement)\n{\n")
+edit("iokit/bsddev/IOKitBSDInit.cpp",
+     "\tkern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(\n\t\tproc,\n\t\tentitlement);\n\n\tif (ret == KERN_SUCCESS) {\n\t\treturn true;\n\t}\n\n\treturn false;\n}\n",
+     "\tkern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(\n\t\tproc,\n\t\tentitlement);\n\n\tif (ret == KERN_SUCCESS) {\n\t\treturn true;\n\t}\n\n"
+     "\t" + "/* LINUX64-X86 */ " + "return linux64_hid_grant(proc, entitlement);\n}\n")
+edit("iokit/bsddev/IOKitBSDInit.cpp",
+     "\tkern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(\n\t\tproc,\n\t\tentitlement);\n\tif (ret == KERN_SUCCESS) {\n\t\treturn true;\n\t}\n\n\t/* Check for the presence of an object */\n",
+     "\tkern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(\n\t\tproc,\n\t\tentitlement);\n\tif (ret == KERN_SUCCESS) {\n\t\treturn true;\n\t}\n"
+     "\t" + "/* LINUX64-X86 */ " + "if (linux64_hid_grant(proc, entitlement)) {\n\t\treturn true;\n\t}\n\n\t/* Check for the presence of an object */\n")
+edit("iokit/Kernel/IOUserClient.cpp",
+     "\tkern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(\n\t\tproc,\n\t\tentitlement,\n\t\t&entitlement_object);\n\n\tif (ret != KERN_SUCCESS) {\n\t\treturn NULL;\n\t}\n\tassert(entitlement_object != NULL);\n",
+     "\tkern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(\n\t\tproc,\n\t\tentitlement,\n\t\t&entitlement_object);\n\n"
+     "\t" + "/* LINUX64-X86 */ " + "if (ret != KERN_SUCCESS) {\n"
+     "\t\treturn linux64_hid_grant(proc, entitlement) ? (OSObject *)kOSBooleanTrue : NULL;\n"
+     "\t}\n\tassert(entitlement_object != NULL);\n")
+
+edit("iokit/Kernel/IOUserClient.cpp",
+     "OSObject *\nIOUserClient::copyClientEntitlement( task_t task,\n",
+     MARK + "extern \"C\" boolean_t linux64_hid_grant(proc_t proc, const char *entitlement);\t/* IOKitBSDInit.cpp */\n\n"
+     "OSObject *\nIOUserClient::copyClientEntitlement( task_t task,\n")
+
 print("x86 LINUX64 machine layer applied")

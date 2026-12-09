@@ -85,7 +85,17 @@ install -m 0755 src/toybox/toybox out/toybox
 # ---------------------------------------------------------------- l64tools (ps, sysctl)
 mac-cc -O2 -Wall -o out/l64tools "$HERE/l64tools.c"
 
-for f in out/dash out/toybox out/l64tools; do
+# ---------------------------------------------------------------- l64hid (keyboard and pointer for the GUI)
+# IOKit and CoreFoundation exist only inside the dyld shared cache: link against stub dylibs with their install names
+# (stubs/*.c), dyld binds the real ones at run time.
+mkdir -p stubs/F/CoreFoundation.framework stubs/F/IOKit.framework
+mac-cc -dynamiclib -o stubs/F/CoreFoundation.framework/CoreFoundation "$HERE/stubs/CoreFoundation.c" \
+	-install_name /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation -current_version 4000 -compatibility_version 150
+mac-cc -dynamiclib -o stubs/F/IOKit.framework/IOKit "$HERE/stubs/IOKit.c" \
+	-install_name /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit -current_version 275 -compatibility_version 1
+mac-cc -O2 -Wall -o out/l64hid "$HERE/l64hid.c" -Wl,-F,"$W/stubs/F" -framework IOKit -framework CoreFoundation
+
+for f in out/dash out/toybox out/l64tools out/l64hid; do
 	printf '%-14s %8d bytes  needs: %s\n' "$(basename "$f")" "$(stat -c %s "$f")" \
 		"$("$W/llvm/bin/llvm-objdump" --macho --dylibs-used "$f" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')"
 done
