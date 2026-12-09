@@ -441,6 +441,14 @@ SYM_FUNC_END(xnu_world_abort)
  */
 SYM_FUNC_START(xnu_world_upcall_asm)
 	ENDBR
+	/*
+	 * Interrupts off for the whole switch, whatever the caller had: an interrupt between the IDT and GS swaps lands in the
+	 * wrong kernel's stub with the other kernel's GS (seen: a virtio-blk interrupt with XNU's IDT and Linux's GS, looping
+	 * on #PF in ks_dispatch_kernel). XNU calls the hook from code that runs with interrupts on (the hosted md strategy).
+	 * The caller's RFLAGS (IF included) comes back with the popfq after XNU's state is restored.
+	 */
+	pushfq
+	cli
 	pushq	%rbp
 	pushq	%rbx
 	pushq	%r12
@@ -591,6 +599,7 @@ SYM_FUNC_START(xnu_world_upcall_asm)
 	popq	%r12
 	popq	%rbx
 	popq	%rbp
+	popfq
 	RET
 9:	movq	%r12, %rdi
 	call	xnu_world_abort

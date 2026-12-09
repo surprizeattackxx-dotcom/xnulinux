@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkhfsplus.py - build a plain HFS+ (TN1150) disk image from a directory tree.
 
-Usage: mkhfsplus.py SRC_DIR OUT_IMAGE [--name 'Macintosh HD'] [--no-check]
+Usage: mkhfsplus.py SRC_DIR OUT_IMAGE [--name 'Macintosh HD'] [--extra-mb N] [--no-check]
        mkhfsplus.py --check-only SRC_DIR IMAGE
 
 Stdlib only.  The volume starts at byte 0 (no partition map), volume header at
@@ -318,7 +318,7 @@ def nblocks(n):
     return (n + BLOCK - 1) // BLOCK
 
 
-def build(src, out, volname='Macintosh HD'):
+def build(src, out, volname='Macintosh HD', extra_mb=0):
     t0 = time.time()
     warnings = []
     root, ents, nextcnid = scan(src, warnings)
@@ -337,7 +337,8 @@ def build(src, out, volname='Macintosh HD'):
     data_blocks = sum(e.blocks for e in files)
 
     # catalog size (independent of start blocks)
-    slack_nodes = 16
+    # spare catalog nodes: a writable volume with room to fill grows its catalog (more spare nodes when the image has room)
+    slack_nodes = 16 + extra_mb * 2
     _, cat_nodes, _ = build_catalog(root, ents, vol_units, {}, slack_nodes)
     cat_blocks = cat_nodes * CAT_NODE // BLOCK
     ext_blocks = 1
@@ -347,7 +348,7 @@ def build(src, out, volname='Macintosh HD'):
         bm_blocks = nblocks((total + 7) // 8)
         need2 = need + bm_blocks
         size = need2 * BLOCK
-        size = size + size * 3 // 100 + 8 * 1024 * 1024
+        size = size + size * 3 // 100 + 8 * 1024 * 1024 + extra_mb * (1 << 20)
         size = (size + (1 << 20) - 1) // (1 << 20) * (1 << 20)
         newtotal = size // BLOCK
         if newtotal == total:
@@ -870,12 +871,16 @@ def main(argv):
     name = 'Macintosh HD'
     check = True
     only = False
+    extra_mb = 0
     pos = []
     i = 0
     while i < len(args):
         a = args[i]
         if a == '--name':
             name = args[i + 1]
+            i += 1
+        elif a == '--extra-mb':
+            extra_mb = int(args[i + 1])
             i += 1
         elif a == '--no-check':
             check = False
@@ -889,7 +894,7 @@ def main(argv):
         return 2
     if only:
         return 0 if check_image(pos[1], pos[0])['passed'] else 1
-    st = build(pos[0], pos[1], name)
+    st = build(pos[0], pos[1], name, extra_mb)
     print('image: %s size: %d bytes (%.1f MiB) blocks: %d free: %d' % (
         pos[1], st['size'], st['size'] / 1048576, st['total_blocks'], st['free_blocks']))
     print('files=%d dirs=%d symlinks=%d catalog_nodes=%d built in %.1fs' % (

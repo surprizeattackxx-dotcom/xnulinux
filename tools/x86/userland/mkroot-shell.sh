@@ -6,6 +6,7 @@
 # Usage: mkroot-shell.sh OUT_IMAGE
 # Env:   W  build-userland.sh work dir (binaries in $W/out)   default ~/xnulinux-build/userland
 #        R  extracted x86_64SURamDisk tree (never modified)     default ~/xnulinux-build/tahoe/su-tree
+#        EXTRA_MB  free space to add, in MiB (for a host-disk root: hostdisk= in xnu.ko)  default 0
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT=${1:?usage: mkroot-shell.sh OUT_IMAGE}
@@ -26,6 +27,7 @@ ln -sfn ../usr/bin/l64tools "$S/bin/ps"
 ln -sfn ../bin/l64tools "$S/usr/sbin/sysctl"
 ln -sfn l64tools "$S/usr/bin/ctty"
 ln -sfn l64tools "$S/usr/bin/fputest"
+[ -e "$S/bin/sync" ] || ln -sfn ../usr/bin/l64tools "$S/bin/sync"
 # toybox applets, at toybox's own paths, never over a tool the ramdisk already has (in any of the PATH directories)
 n=0
 while read -r p; do
@@ -48,4 +50,4 @@ chmod 0755 "$S/private/etc/l64-console.sh"
 mkdir -p "$S/private/var/root"
 echo "root: $(find "$S" -type f | wc -l) files, $(find "$S" -type l | wc -l) links, $n toybox applets linked"
 
-python3 -I "$HERE/../mkhfsplus.py" "$S" "$OUT" --name 'Macintosh HD'
+python3 -I "$HERE/../mkhfsplus.py" "$S" "$OUT" --name 'Macintosh HD' --extra-mb "${EXTRA_MB:-0}"

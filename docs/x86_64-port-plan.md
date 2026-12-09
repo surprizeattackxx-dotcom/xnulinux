@@ -885,3 +885,19 @@ Found by running Linux FPU-busy "noise" processes in the guest (`NOISE=1`, `/noi
   every idle sleep was 1000x too short (~10k upcalls/s, one host core at 100%). Now: ~110 idle upcalls/s, QEMU ~5% CPU
   at an idle prompt, boot to prompt unchanged (~41 s), console echo round trip ~55 ms.
 - `tools/x86/vmtest/fpu-soak.sh LABEL N SECS [params]` repeats the fputest soak on a fresh VM.
+
+### 2026-12-08 (late): writable, persistent root on a host file
+
+- XNU side (`apply-linux64-x86.py`, memdev.c + IOKitBSDInit.cpp): xnu.ko's `hostdisk=FILE hostdisk_rw=1` (already served
+  as LINUX64_CALL_RAMDISK_SIZE/_RW) becomes the next free md device (md0 when no RAM disk is passed). Strategy and raw I/O
+  call the host synchronously on the buffer's kernel address. md sizes are uint32 pages, so images stay under 4 GiB.
+- VM: `HOSTDISK=../tahoe/hostdisk.img ./run-shell.sh` attaches the image as a virtio disk (guest /dev/vda) and passes
+  `hostdisk=/dev/vda hostdisk_rw=1`. `EXTRA_MB=2048 tools/x86/userland/mkroot-shell.sh IMG` builds a root with free space
+  (`mkhfsplus.py --extra-mb`, extra catalog nodes too).
+- Found on the way: `xnu_world_upcall_asm` never disabled interrupts. Callers with IF=1 (the md strategy) let a virtio
+  interrupt land between the IDT and GS swaps (XNU's IDT, Linux's GS -> #PF loop in ks_dispatch_kernel), caught with a gdb
+  hbreak on ks_dispatch_kernel conditioned on GS base (`tools/x86/vmtest/catch-linuxgs.py`). The stub now does
+  pushfq/cli on entry and popfq on resume.
+- Verified: root 2.6G with 2.0G free; files written survive a clean restart from the shell (XNU unmounts HFS+, the run
+  ends, the guest survives) and show up on a fresh boot of the same image; 300 MB write ~1.9 s, read back ~1.9 s; RAM-disk
+  boot unchanged; fputest with noise clean on both. `sync` added to l64tools.

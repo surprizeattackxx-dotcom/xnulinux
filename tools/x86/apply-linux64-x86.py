@@ -890,4 +890,131 @@ edit("osfmk/i386/proc_reg.h",
      "static inline int\nlinux64_msr_write_ok(uint32_t msr)\n{\n\treturn !linux64_hook || msr == 0xc0000100 || msr == 0xc0000101 || msr == 0xc0000102 || (msr >= 0xc0000081 && msr <= 0xc0000084);\n}\n\n"
      "#define wrmsr(msr, lo, hi) \\\n\tdo { \\\n\t\tif (linux64_msr_write_ok(msr)) { \\\n\t\t\t__asm__ volatile(\"wrmsr\" : : \"c\" (msr), \"a\" (lo), \"d\" (hi)); \\\n\t\t} \\\n\t} while (0)\n")
 
+# ------------------------------------------------------------------- memdev.c: host-file md disk
+# xnu.ko hostdisk=FILE (hostdisk_rw=1 for writes) serves LINUX64_CALL_RAMDISK_SIZE/_RW on a Linux file. Here that file becomes
+# the next free mdN (md0 when no RAM disk is passed): an md device whose blocks are not memory but host I/O, so the root (rd=md0)
+# can be a writable, persistent, any-size HFS+ image instead of a copy in RAM. Strategy and raw I/O call the host synchronously;
+# the hook reads/writes the XNU buffer directly (the hook runs on XNU's page tables). md's sizes are uint32 pages shifted in
+# 32-bit arithmetic, so the image must stay under 4 GiB.
+edit("bsd/dev/memdev.c",
+     "#define mdPhys          0x04    /* This device is in physical memory */\n",
+     "#define mdPhys          0x04    /* This device is in physical memory */\n"
+     + MARK +
+     "#define mdHost          0x08    /* hosted: blocks are the host's hostdisk file (LINUX64_CALL_RAMDISK_RW) */\n"
+     "#include <linux64/linux64.h>\n"
+     "#include <kern/kalloc.h>\n"
+     "\n"
+     "static long\n"
+     "mdev_host_rw(int write, void *buf, uint64_t len, uint64_t off)\n"
+     "{\n"
+     "\tstruct linux64_rw_req q = { .write = (uint64_t)write, .off = off, .len = len, .buf = buf, .result = -5 };\n"
+     "\n"
+     "\tlinux64_call(LINUX64_CALL_RAMDISK_RW, &q);\n"
+     "\treturn (long)q.result;\n"
+     "}\n")
+
+edit("bsd/dev/memdev.c",
+     "\tmdata = ((addr64_t)mdev[devid].mdBase << 12) + uio->uio_offset; /* Point to the area in \"file\" */\n",
+     MARK +
+     "\tif (mdev[devid].mdFlags & mdHost) {\n"
+     "\t\tuint64_t end = (uint64_t)mdev[devid].mdSize << 12;\n"
+     "\t\tuint32_t chunk = 64 * 1024;\n"
+     "\t\tchar *kb;\n"
+     "\n"
+     "\t\tstatus = 0;\n"
+     "\t\tkb = kalloc_data(chunk, Z_WAITOK);\n"
+     "\t\tif (!kb) {\n"
+     "\t\t\treturn ENOMEM;\n"
+     "\t\t}\n"
+     "\t\twhile (uio_resid(uio) > 0 && (uint64_t)uio->uio_offset < end) {\n"
+     "\t\t\tuint64_t n = MIN((uint64_t)uio_resid(uio), MIN((uint64_t)chunk, end - (uint64_t)uio->uio_offset));\n"
+     "\t\t\tuint64_t off = (uint64_t)uio->uio_offset;\n"
+     "\n"
+     "\t\t\tif (uio_rw(uio) == UIO_READ) {\n"
+     "\t\t\t\tif (mdev_host_rw(0, kb, n, off) != (long)n) {\n"
+     "\t\t\t\t\tstatus = EIO;\n"
+     "\t\t\t\t\tbreak;\n"
+     "\t\t\t\t}\n"
+     "\t\t\t\tstatus = uiomove(kb, (int)n, uio);\n"
+     "\t\t\t} else {\n"
+     "\t\t\t\tstatus = uiomove(kb, (int)n, uio);\n"
+     "\t\t\t\tif (!status && mdev_host_rw(1, kb, n, off) != (long)n) {\n"
+     "\t\t\t\t\tstatus = EIO;\n"
+     "\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t\tif (status) {\n"
+     "\t\t\t\tbreak;\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t\tkfree_data(kb, chunk);\n"
+     "\t\treturn status;\n"
+     "\t}\n"
+     "\tmdata = ((addr64_t)mdev[devid].mdBase << 12) + uio->uio_offset; /* Point to the area in \"file\" */\n")
+
+edit("bsd/dev/memdev.c",
+     "\tif (buf_map(bp, (caddr_t *)&vaddr)) {\n\t\tpanic(\"ramstrategy: buf_map failed\");\n\t}\n",
+     "\tif (buf_map(bp, (caddr_t *)&vaddr)) {\n\t\tpanic(\"ramstrategy: buf_map failed\");\n\t}\n"
+     + MARK +
+     "\tif (mdev[devid].mdFlags & mdHost) {\n"
+     "\t\tuint64_t n = buf_count(bp);\n"
+     "\t\tlong r = mdev_host_rw((buf_flags(bp) & B_READ) ? 0 : 1, (void *)vaddr, n, blkoff);\n"
+     "\n"
+     "\t\tbuf_unmap(bp);\n"
+     "\t\tif (r != (long)n) {\n"
+     "\t\t\tprintf(\"md%d: host %s of %llu at %llu -> %ld\\n\", devid, (buf_flags(bp) & B_READ) ? \"read\" : \"write\",\n"
+     "\t\t\t    n, (uint64_t)blkoff, r);\n"
+     "\t\t\tbuf_seterror(bp, r == -30 ? EROFS : EIO);\n"
+     "\t\t} else {\n"
+     "\t\t\tbuf_setresid(bp, 0);\n"
+     "\t\t}\n"
+     "\t\tbuf_biodone(bp);\n"
+     "\t\treturn;\n"
+     "\t}\n")
+
+edit("bsd/dev/memdev.c",
+     "\ndev_t\nmdevlookup(int devid)\n{\n",
+     "\n" + MARK +
+     "/* The host's hostdisk file as the next free mdN, once (IOFindBSDRoot may run several times). */\n"
+     "void mdevadd_host(void);\n"
+     "void\n"
+     "mdevadd_host(void)\n"
+     "{\n"
+     "\tstatic int done;\n"
+     "\tuint64_t size = 0;\n"
+     "\tdev_t dev;\n"
+     "\tint i;\n"
+     "\n"
+     "\tif (!linux64_hook || done) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tdone = 1;\n"
+     "\tlinux64_call(LINUX64_CALL_RAMDISK_SIZE, &size);\n"
+     "\tsize &= ~0xfffULL;\n"
+     "\tif (!size) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tif (size > 0xfffff000ULL) {\n"
+     "\t\tprintf(\"linux64: host disk is %llu bytes, md handles 4 GiB at most; using the first 4 GiB\\n\", size);\n"
+     "\t\tsize = 0xfffff000ULL;\n"
+     "\t}\n"
+     "\t/* a base page that overlaps no memory md: page 1 (host devices never use mdBase) */\n"
+     "\tdev = mdevadd(-1, 1, (unsigned int)(size >> 12), 0);\n"
+     "\tif ((int)dev == -1) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\ti = minor(dev);\n"
+     "\tmdev[i].mdFlags |= mdHost;\n"
+     "\tprintf(\"linux64: host disk is md%d, %llu bytes\\n\", i, size);\n"
+     "}\n"
+     "\ndev_t\nmdevlookup(int devid)\n{\n")
+
+edit("iokit/bsddev/IOKitBSDInit.cpp",
+     "//\n//\tNow check if we are trying to root on a memory device\n//\n",
+     MARK +
+     "\t{\n"
+     "\t\textern void mdevadd_host(void);\n"
+     "\t\tmdevadd_host();\t\t/* hosted: xnu.ko's hostdisk file as an md device (no-op otherwise) */\n"
+     "\t}\n"
+     "//\n//\tNow check if we are trying to root on a memory device\n//\n")
+
 print("x86 LINUX64 machine layer applied")

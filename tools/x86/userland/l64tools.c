@@ -372,6 +372,7 @@ int main(int argc, char **argv)
 	if (!strcmp(me, "sysctl")) return do_sysctl(argc, argv);
 	if (!strcmp(me, "ctty")) return do_ctty(argc, argv);
 	if (!strcmp(me, "fputest")) return do_fputest(argc, argv);
+	if (!strcmp(me, "sync")) { sync(); return 0; }
 	fprintf(stderr, "l64tools: run as ps, sysctl, ctty or fputest\n");
 	return 2;
 }
