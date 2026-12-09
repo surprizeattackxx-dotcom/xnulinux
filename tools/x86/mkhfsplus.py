@@ -456,23 +456,45 @@ def build(src, out, volname='Macintosh HD', extra_mb=0):
 
 
 def _copy(sfd, dfd, n, doff):
+    # a sparse source (a raw disk image) keeps its holes: copy only its data ranges (the image's blocks for the file are
+    # allocated either way; unwritten ones read back as zeros and cost the host file nothing)
+    if n >= (64 << 20) and hasattr(os, 'SEEK_DATA'):
+        pos = 0
+        try:
+            while pos < n:
+                start = os.lseek(sfd, pos, os.SEEK_DATA)
+                if start >= n:
+                    break
+                end = min(os.lseek(sfd, start, os.SEEK_HOLE), n)
+                _copy_range(sfd, dfd, start, end - start, doff)
+                pos = end
+            return
+        except OSError as e:
+            if e.errno != 6:  # ENXIO: no data after pos
+                raise
+            return
+    _copy_range(sfd, dfd, 0, n, doff)
+
+
+def _copy_range(sfd, dfd, soff, n, doff):
+    """Copy n bytes from source offset soff to image offset doff + soff."""
     done = 0
     if hasattr(os, 'copy_file_range'):
         try:
             while done < n:
-                r = os.copy_file_range(sfd, dfd, min(n - done, 1 << 30), done, doff + done)
+                r = os.copy_file_range(sfd, dfd, min(n - done, 1 << 30), soff + done, doff + soff + done)
                 if r == 0:
                     break
                 done += r
         except OSError:
             pass
     while done < n:
-        chunk = os.pread(sfd, min(8 << 20, n - done), done)
+        chunk = os.pread(sfd, min(8 << 20, n - done), soff + done)
         if not chunk:
             raise SystemExit('short read')
         w = 0
         while w < len(chunk):
-            w += os.pwrite(dfd, chunk[w:], doff + done + w)
+            w += os.pwrite(dfd, chunk[w:], doff + soff + done + w)
         done += len(chunk)
 
 

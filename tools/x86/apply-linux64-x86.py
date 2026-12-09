@@ -58,7 +58,8 @@ edit("osfmk/i386/i386_init.c",
      + MARK +
      "/* The hosted machine layer's state; xnu.ko writes linux64_hook/slide before entering vstart. */\n"
      "uintptr_t               linux64_hook;\n"
-     "uintptr_t               linux64_slide;\n"
+     "uintptr_t               linux64_slide;\n" + MARK +
+     "uintptr_t               linux64_hostmap;\t/* VA of 2 pages: Linux's PML4, then Linux's PDPT under PML4[511] */\n"
      "unsigned int            linux64_vint[LINUX64_CPU_SLOTS];\n"
      "unsigned int            linux64_ipi_pending[LINUX64_CPU_SLOTS];\n"
      "unsigned long           linux64_dbg[LINUX64_NCOUNTERS];\n")
@@ -591,11 +592,8 @@ edit("osfmk/i386/cpuid.c",
 # direct map are then unmapped, so the first call to linux64_hook faults (stale global TLB entries hid it for a while).
 # xnu.ko publishes a page with a copy of Linux's PML4 (page 0) and of the PDPT under its PML4[511] (page 1) in
 # linux64_hostmap; graft Linux's kernel-half PML4 slots that XNU left empty and the top two PDPT entries of slot 511 (Linux's
-# kernel text and module area) before the CR3 load.
-edit("osfmk/i386/i386_init.c",
-     "uintptr_t               linux64_slide;\n",
-     "uintptr_t               linux64_slide;\n" + MARK +
-     "uintptr_t               linux64_hostmap;\t/* VA of 2 pages: Linux's PML4, then Linux's PDPT under PML4[511] */\n")
+# kernel text and module area) before the CR3 load. (linux64_hostmap is declared in the state block above: an edit
+# anchored inside another edit's text re-applies it on every run.)
 edit("osfmk/i386/i386_init.c",
      "\tidt64_remap();\n\n\tpostcode(VSTART_SET_CR3);\n",
      "\tidt64_remap();\n\n" + MARK +
@@ -1171,7 +1169,9 @@ edit("bsd/vfs/vfs_subr.c",
      "\t\tif (linux64_hook) {\n"
      "\t\t\tint l64rw = 0;\n"
      "\n"
-     "\t\t\tif (PE_parse_boot_argn(\"l64rootrw\", &l64rw, sizeof(l64rw)) && l64rw) {\n"
+     "\t\t\t/* not for APFS: an image-booted APFS root (rp0=file:///IMG) is mounted read-only and goes writable through\n"
+     "\t\t\t * mount-phase-1's mount -uw; APFS refuses a writable initial root mount */\n"
+     "\t\t\tif (PE_parse_boot_argn(\"l64rootrw\", &l64rw, sizeof(l64rw)) && l64rw && strcmp(vfsp->vfc_name, \"apfs\")) {\n"
      "\t\t\t\tmp->mnt_flag &= ~MNT_RDONLY;\n"
      "\t\t\t}\n"
      "\t\t}\n")
@@ -1655,5 +1655,25 @@ edit("libkern/conf/files",
      "libkern/gen/OSAtomicOperations.c\t\t\tstandard\n",
      MARK.replace("/*", "#").replace(" */", "") + "libkern/firehose/firehose_buffer.c\t\t\tstandard\n"
      "libkern/gen/OSAtomicOperations.c\t\t\tstandard\n")
+
+# imageboot of a local disk image (rp0=file:///IMG) from the hosted outer root: the outer root comes from rootdev=md0, but
+# APFS's mountroot reads rootdev=/rd= as well and then takes the image's container from the outer md device as a ramdisk
+# boot (a second container on the same image: "SIP recorded the same protected device with different entitlements"
+# panic). Hide them once the image is attached, so APFS roots from the IOKit disk the image became.
+edit("bsd/kern/imageboot.c",
+     "\t\trootdev = dev;\n\t\tmountroot = NULL;\n\t\tprintf(\"%s: root device 0x%x\\n\", __FUNCTION__, rootdev);\n",
+     "\t\trootdev = dev;\n\t\tmountroot = NULL;\n\t\tprintf(\"%s: root device 0x%x\\n\", __FUNCTION__, rootdev);\n"
+     + MARK +
+     "#if defined(__x86_64__)\n"
+     "\t\t{\n"
+     "\t\t\textern uintptr_t linux64_hook;\n"
+     "\t\t\tchar *l64ba = linux64_hook ? PE_boot_args() : NULL;\n"
+     "\t\t\tfor (char *l64p = l64ba; l64p && *l64p; l64p++) {\n"
+     "\t\t\t\tif ((l64p == l64ba || l64p[-1] == ' ') && (!strncmp(l64p, \"rootdev=\", 8) || !strncmp(l64p, \"rd=\", 3))) {\n"
+     "\t\t\t\t\tl64p[0] = 'x';\t/* \"xootdev=\", \"xd=\": no longer the root for anyone */\n"
+     "\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "#endif\n")
 
 print("x86 LINUX64 machine layer applied")
