@@ -7,6 +7,10 @@ import os, struct, sys
 p = sys.argv[1]
 sz = os.path.getsize(p)
 with open(p, 'r+b') as f:
+    f.seek(1024)
+    if f.read(2) not in (b'H+', b'HX'):
+        print('%s: not HFS+, nothing to clean' % p)
+        sys.exit(0)
     for off in (1024, sz - 1024):
         f.seek(off)
         h = f.read(8)

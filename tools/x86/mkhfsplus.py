@@ -344,7 +344,7 @@ def build(src, out, volname='Macintosh HD', extra_mb=0):
 
     # catalog size (independent of start blocks)
     # spare catalog nodes: a writable volume with room to fill grows its catalog (more spare nodes when the image has room)
-    slack_nodes = 16 + extra_mb * 2
+    slack_nodes = 16 + min(extra_mb * 2, 20000)  # catalog growth room; the header node map holds ~63k nodes in all
     _, cat_nodes, _ = build_catalog(root, ents, vol_units, {}, slack_nodes)
     cat_blocks = cat_nodes * CAT_NODE // BLOCK
     ext_blocks = 1
