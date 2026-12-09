@@ -653,6 +653,7 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 
 /* A secondary CPU's host thread: its own world, entered at linux64_cpu_entry(cpu_data); returns when the run ends */
 static unsigned long cpu_start_arg[XNU_MAX_CPUS];
+static u64_t cpu_start_t0[XNU_MAX_CPUS];	/* host counter at LINUX64_CALL_CPU_START (how long its thread took to run) */
 #ifdef CONFIG_X86_64
 static void *cpu_world_mem[XNU_MAX_CPUS][2];	/* kzalloc blocks of the secondary save areas: host stack, XSAVE area */
 #endif
@@ -666,6 +667,7 @@ static int cpu_fn(void *arg)
 	if (!cpu_start_arg[c])
 		return 0;			/* the run ended first: told to stop */
 	logkv("xnu: XNU CPU starts on Linux CPU", (u64_t)c);
+	logkv("xnu:   its thread ran this many us after the start request", (fki_counter() - cpu_start_t0[c]) * 1000000ULL / fki_counter_frequency());
 	if (park_secondaries) {	/* diagnostics: the CPU is asked for but never enters XNU */
 		logkv("xnu: secondary CPU parked (park_secondaries)", (u64_t)c);
 		cpu_running[c] = 0;
@@ -997,6 +999,9 @@ static void fpu_area_check(const char *when, unsigned long call)
 /* each CPU's host calls so far, the last one's number, and whether it is inside one: the monitor's silent-CPU check */
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS], last_call_slot[LINUX64_CPU_SLOTS];
 static volatile int in_call_slot[LINUX64_CPU_SLOTS];
+static char *put_dec(char *p, unsigned long v);
+static void put_str(char **p, const char *s);
+static volatile u64_t call_t0_slot[LINUX64_CPU_SLOTS];	/* host counter when this CPU entered its current host call */
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	unsigned in_s = this_slot();	/* the thread is bound to its CPU while in the host */
@@ -1025,6 +1030,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return 1;
 	}
 	u64_t t0 = fki_counter();
+	call_t0_slot[in_s] = t0;
 	in_call_slot[in_s] = 1;
 #ifdef CONFIG_X86_64
 	fpu_area_check("xnu: XSAVE area bad right after the upcall's XSAVE", call);
@@ -1234,6 +1240,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		logs_alert("xnu: XNU panic:");
 		logs_alert(m);
 		logkv("xnu: panic on Linux CPU", (u64_t)this_slot());
+		for (int c = 0; c < cpus; c++) {	/* where every XNU CPU is: its last host call, inside it or not, for how long */
+			unsigned sl = LINUX64_CPU_SLOT(cpu_mpidr[c]);
+			char ab[200]; char *q = ab;
+			put_str(&q, "xnu:   XNU CPU "); q = put_dec(q, (unsigned long)c);
+			put_str(&q, " last host call "); q = put_dec(q, last_call_slot[sl]);
+			put_str(&q, in_call_slot[sl] ? " (inside it for " : " (back in XNU; entered it ");
+			q = put_dec(q, (unsigned long)((fki_counter() - call_t0_slot[sl]) * 1000ULL / fki_counter_frequency()));
+			put_str(&q, in_call_slot[sl] ? " ms)" : " ms ago)");
+			put_str(&q, " upcalls "); q = put_dec(q, upcalls_slot[sl]);
+			*q = 0;
+			logs(ab);
+		}
 		logkv("xnu: panic caller", a2);
 #ifdef CONFIG_X86_64
 		{	/* x86: the frame-pointer chain is often broken by frameless leaf routines; list every word on this stack that points
@@ -1299,6 +1317,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		worlds[c].xnu_cr4 = xnu_worlds[this_slot()]->xnu_cr4;
 #endif
 		cpu_running[c] = 1;
+		cpu_start_t0[c] = fki_counter();
 		WRITE_ONCE(cpu_start_arg[c], a2);
 		fki_thread_wake(cpu_thread[c]);
 		return 0;

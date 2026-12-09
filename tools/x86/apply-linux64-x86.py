@@ -1005,7 +1005,7 @@ edit("bsd/dev/memdev.c",
      "{\n"
      "\tstruct linux64_rw_req q = { .write = (uint64_t)write, .off = off, .len = len, .buf = buf, .result = -5 };\n"
      "\n"
-     "\tlinux64_call(LINUX64_CALL_RAMDISK_RW, &q);\n"
+     "\t/* blocks for the host's I/O: out of the TLB-shootdown set meanwhile (seen: CPU 1 64 s in a disk read while CPU 0 spun\n\t * in pmap_flush_tlbs for its ack with Linux interrupts off on its CPU, \"IPI timeout ... @pmap.c:3123\") */\n\textern unsigned long linux64_x86_call_away(enum linux64_call call, unsigned long a1, unsigned long a2);\n\t(void)linux64_x86_call_away(LINUX64_CALL_RAMDISK_RW, (unsigned long)&q, 0);\n"
      "\treturn (long)q.result;\n"
      "}\n")
 
@@ -1294,6 +1294,13 @@ edit("osfmk/i386/mp.c",
      "\tif (linux64_hook) {\n"
      "\t\tlinux64_call2(LINUX64_CALL_CPU_START, (unsigned long)psip->target_lapic,\n"
      "\t\t    (unsigned long)cpu_datap(psip->target_cpu));\n"
+     "\t\t/* wait for it with host yields, not mp_wait_for_cpu_up's delay() spin with this Linux CPU's interrupts off: the\n"
+     "\t\t * new CPU's host thread can need this CPU meanwhile (a kernel TLB-flush IPI), and then it never started\n"
+     "\t\t * (\\\"Failed to start CPU 01\\\", 3 of 20 soak boots) */\n"
+     "\t\tuint64_t l64_deadline = mach_absolute_time() + 10ULL * NSEC_PER_SEC;\n"
+     "\t\twhile (!cpu_datap(psip->target_cpu)->cpu_running && mach_absolute_time() < l64_deadline) {\n"
+     "\t\t\t(void)linux64_call2(LINUX64_CALL_IDLE, 0, (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);\n"
+     "\t\t}\n"
      "\t} else {\n"
      "\t\ti386_start_cpu(psip->target_lapic, psip->target_cpu);\n"
      "\t}\n")
@@ -1412,7 +1419,31 @@ edit("osfmk/i386/machine_routines.c",
      "\t\tlinux64_x86_ipi_take(NULL);\n"
      "\t\tlinux64_vint[s] = 1;\n"
      "\t}\n"
-     "}\n\n"
+     "\t/* a long wait (a TLB-flush or cross-call wait, a spinlock) keeps this Linux CPU's interrupts off: now and then let Linux\n"
+     "\t * take them, or a host operation another CPU waits in (its disk read) can need this CPU and both wait forever */\n"
+     "\tstatic unsigned int linux64_poll_turns[LINUX64_CPU_SLOTS];\n"
+     "\tif ((++linux64_poll_turns[s] & 0x3ff) == 0) {\n"
+     "\t\t(void)linux64_call2(LINUX64_CALL_IDLE, 0, (unsigned long)&linux64_ipi_pending[s]);\n"
+     "\t}\n"
+     "}\n"
+     "\n"
+     "/* A host call that can block (disk I/O): no XNU code runs on this CPU meanwhile, so leave the TLB-shootdown set as an idle\n"
+     " * CPU does (MARK_CPU_ACTIVE catches up on return) instead of making other CPUs wait for the host operation. */\n"
+     "unsigned long linux64_x86_call_away(enum linux64_call call, unsigned long a1, unsigned long a2);\n"
+     "unsigned long\n"
+     "linux64_x86_call_away(enum linux64_call call, unsigned long a1, unsigned long a2)\n"
+     "{\n"
+     "\tboolean_t istate = ml_set_interrupts_enabled(FALSE);\n"
+     "\tdisable_preemption();\n"
+     "\tint cnum = cpu_number();\n"
+     "\tMARK_CPU_IDLE(cnum);\n"
+     "\tunsigned long r = linux64_call2(call, a1, a2);\n"
+     "\tMARK_CPU_ACTIVE(cnum);\n"
+     "\tenable_preemption();\n"
+     "\t(void)ml_set_interrupts_enabled(istate);\n"
+     "\treturn r;\n"
+     "}\n"
+     "\n"
      "boolean_t\nml_get_interrupts_enabled(void)\n")
 # ...and before vm_commpage_init(), as on a Mac (AppleACPICPU registers them in PE_init_iokit): commpage_populate() records
 # machine_info.logical_cpu_max/physical_cpu_max, which ml_processor_register raises. Registered after it, the commpage said
@@ -1533,5 +1564,6 @@ edit("osfmk/i386/locks_i386.c",
      "\t\treturn;\n"
      "\t}\n"
      "\thas_lock_pv = cpuid_vmm_present() &&\n")
+
 
 print("x86 LINUX64 machine layer applied")
