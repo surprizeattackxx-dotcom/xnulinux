@@ -1571,7 +1571,7 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		struct adt a;
 
 		adt_init(&a, base_va + off_dt, 0x10000);
-		adt_node(&a, 3, 4);				/* / */
+		adt_node(&a, 3, 5);				/* / */
 		adt_prop_str(&a, "name", "device-tree");
 		adt_prop_str(&a, "model", "MacBookPro16,1");	/* AppleMobileFileIntegrity and the platform kexts key off a Mac model */
 		adt_prop_str(&a, "compatible", "MacBookPro16,1");
@@ -1580,12 +1580,19 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		fki_random(x86_seed, sizeof(x86_seed));
 		u64_t off_rd = (off_dt + 0x10000 + 0xfff) & ~0xfffULL;	/* the root RAM disk follows the device tree (page aligned) */
 
-		adt_node(&a, 3 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
+		adt_node(&a, 6 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
 		/* kern.bootuuid (IOGetBootUUID) reads /chosen boot-uuid, as a bootloader passes it; libignition gives up without it */
 		adt_prop_str(&a, "boot-uuid", boot_uuid ? boot_uuid : "368C57E1-2C56-4EE3-8238-AA5CA2E8187D");
 		if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
+		{	/* IODTNVRAM (on /options below) sizes its store from these; no nvram-proxy-data: it starts empty, in memory */
+			u32 bank_size = 0x10000, bank_count = 1, bank_current = 0;
+
+			adt_prop(&a, "nvram-bank-size", &bank_size, sizeof(bank_size));
+			adt_prop(&a, "nvram-bank-count", &bank_count, sizeof(bank_count));
+			adt_prop(&a, "nvram-current-bank", &bank_current, sizeof(bank_current));
+		}
 		if (rd_size) {
 			u64_t rdp[2] = { phys + off_rd, rd_size };
 
@@ -1607,6 +1614,9 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		adt_node(&a, 2, 0);				/* /product: read by initUDIDEnforcement */
 		adt_prop_str(&a, "name", "product");
 		adt_prop_str(&a, "product-name", "MacBookPro16,1");
+		adt_node(&a, 1, 0);				/* /options: IOPlatformExpertDevice::createNVRAM puts IODTNVRAM here (kernelmanagerd
+							 * exits with "NVRAM isn't supported on this system" without it) */
+		adt_prop_str(&a, "name", "options");
 		if (a.err) { logs("xnu: x86 device tree does not fit"); return 0; }
 		ba->deviceTreeP = (u32)(phys + off_dt);
 		ba->deviceTreeLength = (u32)adt_size(&a);
@@ -1621,6 +1631,30 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 			ba->ksize = (u32)(((off_rd + rd_size + 0xfff) & ~0xfffULL) - image_off);
 			logkv("xnu: x86 root RAM disk phys", phys + off_rd);
 			logkv("xnu: x86 root RAM disk bytes", rd_size);
+		}
+		if (FB_SIZE) {
+			/*
+			 * The display: a boot framebuffer as boot.efi leaves the GOP one (boot_args Video, 32 bpp), 2 MiB aligned
+			 * after the RAM disk (or the device tree) and inside kaddr+ksize, so XNU never hands its pages out. XNU's
+			 * IOLinux64Platform publishes it as the "display" nub IONDRVSupport's IONDRVFramebuffer drives (IOBootNDRV);
+			 * fb_dump copies it to a host file.
+			 */
+			u64_t end = rd_size ? off_rd + rd_size : off_dt + adt_size(&a);
+			u64_t off_fb = (end + 0x1fffffULL) & ~0x1fffffULL;
+
+			if (off_fb + FB_SIZE + 0x1000000 > size) { logs("xnu: x86 framebuffer does not fit the DRAM block"); return 0; }
+			for (u64_t i = 0; i < FB_SIZE / 4; i++)
+				((u32 *)(base_va + off_fb))[i] = 0xff202020;	/* dark grey: a visible "nothing drawn yet" */
+			ba->Video.v_baseAddr = phys + off_fb;
+			ba->Video.v_display = 1;			/* GRAPHICS_MODE */
+			ba->Video.v_rowBytes = (u32)fb_width * 4;
+			ba->Video.v_width = (u32)fb_width;
+			ba->Video.v_height = (u32)fb_height;
+			ba->Video.v_depth = 32;
+			ba->ksize = (u32)(((off_fb + FB_SIZE + 0xfff) & ~0xfffULL) - image_off);
+			fb_off = off_fb;
+			logkv("xnu: x86 framebuffer phys", phys + off_fb);
+			logkv("xnu: x86 framebuffer bytes", FB_SIZE);
 		}
 	}
 	ba->PhysicalMemorySize = size;

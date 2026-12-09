@@ -231,6 +231,17 @@ edit("iokit/bsddev/IOKitBSDInit.cpp",
      "kern_return_t\nIOKitBSDInit( void )\n",
      MARK + "extern \"C\" void\nlinux64_rematch_bsd(void)\n{\n"
      "\tIOService *prov = IOService::getResourceService();\n"
+     "\t/* already started by IOKit matching (it is with the recovery's collections): a second start registers hfs's sysctls\n"
+     "\t * again -> panic \"attempting to register a sysctl at previously registered slot\" */\n"
+     "\t/* (its service is not findable by class name: ask the VFS table, giving matching up to 2 s) */\n"
+     "\textern int linux64_vfs_registered(const char *name);\n"
+     "\tfor (int i = 0; i < 20; i++) {\n"
+     "\t\tif (linux64_vfs_registered(\"hfs\")) {\n"
+     "\t\t\tprintf(\"linux64: hfs already started by matching\\n\");\n"
+     "\t\t\treturn;\n"
+     "\t\t}\n"
+     "\t\tIOSleep(100);\n"
+     "\t}\n"
      "\tOSObject *o = OSMetaClass::allocClassWithName(\"com_apple_filesystems_hfs\");\n"
      "\tIOService *svc = OSDynamicCast(IOService, o);\n"
      "\tprintf(\"linux64: direct-start hfs obj %p svc %p\\n\", (void *)o, (void *)svc);\n"
@@ -834,12 +845,54 @@ edit("libkern/crypto/corecrypto_rand.c",
 # ------------------------------------------------------------------- IOKit platform expert
 # On a Mac the platform expert (AppleACPIPlatformExpert) is a kext in the kernelcache; a bare hosted kernel has only
 # IOPanicPlatform, which panics. A minimal in-kernel expert with a higher probe score takes the platform device instead.
+# xnu.ko puts a boot framebuffer in boot_args Video (as boot.efi does with the GOP one). On a Mac the PCI GPU (or ACPI) carries
+# it; the hosted platform has neither, but IONDRVSupport's IONDRVFramebuffer also matches an IOPlatformDevice named "display"
+# (personality 2) and drives the boot framebuffer through IOBootNDRV when one of the nub's device-memory ranges contains
+# getConsoleInfo()'s v_baseAddr (IOGraphics IONDRVFramebuffer.cpp, IOBootNDRV::fromRegistryEntry). IONDRVSupport is in the
+# System kernel collection: the nub waits, registered, until kernelmanagerd loads that collection and matching runs again.
+PLATFORM_START_TAIL = (MARK +
+     "\t/* the in-memory IODTNVRAM createNVRAM() put on /options (xnu.ko's device tree has one): registered, so user space\n"
+     "\t * finds NVRAM (kernelmanagerd exits without it) */\n"
+     "\tif (linux64_hook) {\n"
+     "\t\tpublishNVRAM();\n"
+     "\t}\n"
+     "\tregisterService();\n"
+     "\tif (linux64_hook) {\n"
+     "\t\tPE_Video v = {};\n"
+     "\n"
+     "\t\tif (PE_current_console(&v) == 0 && v.v_baseAddr && v.v_width && v.v_height && v.v_rowBytes) {\n"
+     "\t\t\tIOPlatformDevice *nub = new IOPlatformDevice;\n"
+     "\t\t\tIOPhysicalAddress base = (IOPhysicalAddress)(v.v_baseAddr & ~3UL);\n"
+     "\t\t\tIOPhysicalLength len = round_page((IOPhysicalLength)v.v_rowBytes * v.v_height);\n"
+     "\t\t\tIODeviceMemory *mem = IODeviceMemory::withRange(base, len);\n"
+     "\n"
+     "\t\t\tif (nub && mem && nub->init()) {\n"
+     "\t\t\t\tOSArray *ranges = OSArray::withObjects((const OSObject **)&mem, 1, 1);\n"
+     "\n"
+     "\t\t\t\tnub->setName(\"display\");\n"
+     "\t\t\t\tnub->setProperty(\"name\", (void *)\"display\", sizeof(\"display\"));\n"
+     "\t\t\t\tnub->setProperty(\"AAPL,boot-display\", kOSBooleanTrue);\n"
+     "\t\t\t\tif (ranges) {\n"
+     "\t\t\t\t\tnub->setDeviceMemory(ranges);\n"
+     "\t\t\t\t\tranges->release();\n"
+     "\t\t\t\t}\n"
+     "\t\t\t\tif (nub->attach(this)) {\n"
+     "\t\t\t\t\tnub->registerService();\n"
+     "\t\t\t\t\tIOLog(\"linux64: display nub %lux%lu at 0x%llx (%llu bytes)\\n\", v.v_width, v.v_height,\n"
+     "\t\t\t\t\t    (unsigned long long)base, (unsigned long long)len);\n"
+     "\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t\tOSSafeReleaseNULL(mem);\n"
+     "\t\t\tOSSafeReleaseNULL(nub);\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\treturn true;\n}\n")
 edit("iokit/Kernel/IOPlatformExpert.cpp",
      "class IOPanicPlatform : IOPlatformExpert {\n",
      MARK +
      "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
      "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n/* hw.machine (uname -m) and hw.model, as an Intel Mac reports them */\nbool\nIOLinux64Platform::getMachineName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"x86_64\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getModelName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
-     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tregisterService();\n\treturn true;\n}\n\n"
+     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n" + PLATFORM_START_TAIL + "\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
@@ -1016,5 +1069,88 @@ edit("iokit/bsddev/IOKitBSDInit.cpp",
      "\t\tmdevadd_host();\t\t/* hosted: xnu.ko's hostdisk file as an md device (no-op otherwise) */\n"
      "\t}\n"
      "//\n//\tNow check if we are trying to root on a memory device\n//\n")
+
+# ------------------------------------------------------------------- vfs_subr.c: writable hosted root
+# A hosted root on xnu.ko's hostdisk (hostdisk_rw=1) can be mounted read-write from the start: boot-arg l64rootrw=1 clears
+# MNT_RDONLY before the file system's mountroot. Apple's recovery keeps its root read-only and makes /System/Volumes/Data a
+# separate writable volume (apfs_boot_util, which skips a non-APFS root); on one writable HFS+ volume nothing else would be
+# writable (launchd's log, kernelmanagerd's temporary directory -> it exits and the System KC is never loaded).
+edit("bsd/vfs/vfs_subr.c", "#include <linux64/linux64.h>\n",
+     "#include <linux64/linux64.h>\n#include <pexpert/pexpert.h>\t/* PE_parse_boot_argn: l64rootrw */\n")
+edit("bsd/vfs/vfs_subr.c",
+     "\t\tmp = vfs_rootmountalloc_internal(vfsp, \"root_device\");\n\t\tmp->mnt_devvp = rootvp;\n",
+     "\t\tmp = vfs_rootmountalloc_internal(vfsp, \"root_device\");\n\t\tmp->mnt_devvp = rootvp;\n"
+     + MARK +
+     "\t\tif (linux64_hook) {\n"
+     "\t\t\tint l64rw = 0;\n"
+     "\n"
+     "\t\t\tif (PE_parse_boot_argn(\"l64rootrw\", &l64rw, sizeof(l64rw)) && l64rw) {\n"
+     "\t\t\t\tmp->mnt_flag &= ~MNT_RDONLY;\n"
+     "\t\t\t}\n"
+     "\t\t}\n")
+
+# ------------------------------------------------------------------- IOPlatformExpert.cpp: NVRAM, and the boot display as a "display" nub
+edit("iokit/Kernel/IOPlatformExpert.cpp", "#include <linux64/linux64.h>\n",
+     "#include <linux64/linux64.h>\n#include <IOKit/IODeviceMemory.h>\t/* the display nub's range */\n")
+
+# ------------------------------------------------------------------- IONVRAM.cpp: a NULL key reads nothing
+# AppleImage4 (x86 chip, _darwin_cpl0_query_property_bool) reads property 0x20 with a NULL key on purpose; on a Mac the node is
+# AppleEFINVRAM. The hosted platform's /options is plain IODTNVRAM, whose copyProperty(const char *) passed NULL to
+# OSSymbol::withCString -> strnlen(NULL) page fault at mac_policy_initmach.
+edit("iokit/Kernel/IONVRAM.cpp",
+     "IODTNVRAM::copyProperty(const char *aKey) const\n{\n\tOSSharedPtr<const OSSymbol> keySymbol;\n\tOSSharedPtr<OSObject>       theObject;\n\n",
+     "IODTNVRAM::copyProperty(const char *aKey) const\n{\n\tOSSharedPtr<const OSSymbol> keySymbol;\n\tOSSharedPtr<OSObject>       theObject;\n\n"
+     + MARK +
+     "\tif (aKey == nullptr) {\n"
+     "\t\treturn nullptr;\n"
+     "\t}\n")
+
+# ------------------------------------------------------------------- IONVRAMCHRPHandler.cpp: an empty in-memory NVRAM
+# The hosted /options IODTNVRAM has no nvram-proxy-data (no firmware NVRAM): the CHRP handler then had no image, no partition
+# offsets and no variable dictionary, and unserializeVariables() read through a NULL image. Give it a zeroed bank whose
+# common partition is empty: variables live in memory for the run (no NVRAM controller, so nothing is written anywhere).
+edit("iokit/Kernel/IONVRAMCHRPHandler.cpp",
+     "\tif ((image != nullptr) && (length != 0)) {\n\t\tif (handler->unserializeImage(image, length) != kIOReturnSuccess) {\n\t\t\tDEBUG_ALWAYS(\"Unable to unserialize image, len=%#x\\n\", (unsigned int)length);\n\t\t}\n\t}\n",
+     "\tif ((image != nullptr) && (length != 0)) {\n\t\tif (handler->unserializeImage(image, length) != kIOReturnSuccess) {\n\t\t\tDEBUG_ALWAYS(\"Unable to unserialize image, len=%#x\\n\", (unsigned int)length);\n\t\t}\n\t}\n"
+     + MARK +
+     "\telse if (length > sizeof(chrp_nvram_header_t)) {\n"
+     "\t\thandler->_nvramImage = IONewData(uint8_t, length);\n"
+     "\t\trequire(handler->_nvramImage != nullptr, exit);\n"
+     "\t\tbzero(handler->_nvramImage, length);\n"
+     "\t\thandler->_commonPartitionOffset = sizeof(chrp_nvram_header_t);\n"
+     "\t\thandler->_commonPartitionSize = (uint32_t)length - sizeof(chrp_nvram_header_t);\n"
+     "\t\thandler->_systemPartitionOffset = 0xFFFFFFFF;\n"
+     "\t\thandler->_systemPartitionSize = 0;\n"
+     "\t\thandler->_varDict = OSDictionary::withCapacity(1);\n"
+     "\t}\n")
+
+# ------------------------------------------------------------------- kern_newsysctl.c: name the colliding sysctl
+edit("bsd/kern/kern_newsysctl.c",
+     "\t\t\t\tpanic(\"attempting to register a sysctl at previously registered slot : %d\",\n\t\t\t\t    oidp->oid_number);\n",
+     "\t\t\t\t" + "/* LINUX64-X86 */ " + "panic(\"attempting to register a sysctl at previously registered slot : %d (%s, parent has %s)\",\n\t\t\t\t    oidp->oid_number, oidp->oid_name ? oidp->oid_name : \"?\", p->oid_name ? p->oid_name : \"?\");\n")
+
+# ------------------------------------------------------------------- vfs_subr.c: is a file system of this name registered?
+edit("bsd/vfs/vfs_subr.c",
+     "extern int (*mountroot)(void);\n",
+     MARK +
+     "/* linux64_rematch_bsd (IOKitBSDInit.cpp) direct-starts hfs only when IOKit matching has not registered it */\n"
+     "int linux64_vfs_registered(const char *name);\n"
+     "int\n"
+     "linux64_vfs_registered(const char *name)\n"
+     "{\n"
+     "\tstruct vfstable *v;\n"
+     "\tint found = 0;\n"
+     "\n"
+     "\tmount_list_lock();\n"
+     "\tfor (v = vfsconf; v; v = v->vfc_next) {\n"
+     "\t\tif (strncmp(v->vfc_name, name, MFSNAMELEN) == 0) {\n"
+     "\t\t\tfound = 1;\n"
+     "\t\t\tbreak;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tmount_list_unlock();\n"
+     "\treturn found;\n"
+     "}\n\n"
+     "extern int (*mountroot)(void);\n")
 
 print("x86 LINUX64 machine layer applied")

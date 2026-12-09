@@ -104,6 +104,12 @@ int main(void)
 		if (pf) { if (fgets(params, sizeof params, pf)) params[strcspn(params, "\n")] = 0; fclose(pf); printf("INIT: params from /params\n"); }
 		console_forwarder(params);
 		start_noise();
+		{	/* fb_dump on a raw virtio disk (run-shell.sh FB=1): write dirty pages back within ~1 s, so the host sees fresh frames */
+			FILE *v = fopen("/proc/sys/vm/dirty_expire_centisecs", "w");
+			if (v) { fputs("50", v); fclose(v); }
+			v = fopen("/proc/sys/vm/dirty_writeback_centisecs", "w");
+			if (v) { fputs("50", v); fclose(v); }
+		}
 		load("/mods/xnu.ko", params);
 	}
 	printf("INIT: xnu.ko returned, guest survived\n");
