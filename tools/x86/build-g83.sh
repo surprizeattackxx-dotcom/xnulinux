@@ -21,7 +21,8 @@ tools/venv/bin/python -I "$X/kcpageable.py" "$G/BootKernelExtensions.kc" $T/kern
 	"$G/BaseSystemKernelExtensions.kc" $T/syskc_g83.kc | grep -v Warning
 if [ -z "$SKIP_ROOT" ]; then
 	old=userland/root-recovery
-	[ -e "$old" ] && mv "$old" "$old.prev.$(date +%s)"
+	# keep one previous root (each is 2.3 GB; 30 of them once filled 69 GB)
+	[ -e "$old" ] && { rm -rf "$old.prev"; mv "$old" "$old.prev"; }
 	"$X/userland/mkroot-recovery.sh" $T/recovery-root.img 2>&1 | grep 'image:\|check_image\|root:'
 fi
 echo "BUILD-G83 OK"
