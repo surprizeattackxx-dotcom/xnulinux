@@ -3,7 +3,7 @@
 # Talk to it with:  python3 xnucons.py live          (interactive, Ctrl-] quits)
 #                   python3 xnucons.py run 'uname -a' 'ls /'
 # Stop it with:     kill $(cat qemu.pid)
-# Env: GUI=1 (VNC screen + keyboard/mouse: xnuview.py), FB=1 (display: frames to vmtest/fb.raw, fbshot.py -> PNG; FB_W/FB_H), KC_FILE (kernel collection, default ../tahoe/kc_real.kc), HOSTDISK=IMG boots the root from that image file (writable, persistent) instead of a RAM copy. XEXTRA (extra xnu.ko params, e.g. fpu_keep=0), NOISE=1 starts two FPU-busy Linux processes in the guest (for fputest). SHELL_ROOT (root image, default ../tahoe/ramdisk-shell.img; not RAMDISK, which older iteration shells export), RAM_MB (XNU memory, default 256), BOOTARGS (default "rd=md0 -v").
+# Env: CPUS=N (XNU CPUs, default 1), GUI=1 (VNC screen + keyboard/mouse: xnuview.py), FB=1 (display: frames to vmtest/fb.raw, fbshot.py -> PNG; FB_W/FB_H), KC_FILE (kernel collection, default ../tahoe/kc_real.kc), HOSTDISK=IMG boots the root from that image file (writable, persistent) instead of a RAM copy. XEXTRA (extra xnu.ko params, e.g. fpu_keep=0), NOISE=1 starts two FPU-busy Linux processes in the guest (for fputest). SHELL_ROOT (root image, default ../tahoe/ramdisk-shell.img; not RAMDISK, which older iteration shells export), RAM_MB (XNU memory, default 256), BOOTARGS (default "rd=md0 -v").
 cd /home/deck/xnulinux-build || exit 1
 [ -f "vmtest/${KC_FILE:-../tahoe/kc_real.kc}" ] || [ -f tahoe/kc_real.kc ] || { echo "no kernel collection"; exit 1; }
 ./sync.sh || exit 1
@@ -17,6 +17,8 @@ if [ -f qemu.pid ] && kill -0 "$(cat qemu.pid)" 2>/dev/null; then kill "$(cat qe
 if [ -n "$HOSTDISK" ]; then
 	# root on a host file: a QEMU virtio disk (guest /dev/vda) that xnu.ko serves as XNU's md0, writable and persistent
 	[ -f "$HOSTDISK" ] || { echo "no $HOSTDISK (tools/x86/userland: EXTRA_MB=2048 ./mkroot-shell.sh IMG)"; exit 1; }
+	# a run stopped with the root mounted leaves it marked dirty, and XNU refuses a dirty non-journaled HFS+ root
+	python3 -I "$(dirname "$0")/hfsclean.py" "$HOSTDISK" > /dev/null || exit 1
 	export QEXTRA="-drive file=$(realpath "$HOSTDISK"),if=virtio,format=raw,cache=writeback"
 	ROOTRD= ROOTP="hostdisk=/dev/vda hostdisk_rw=1"
 	BOOTARGS=${BOOTARGS:-rd=md0 -v l64rootrw=1}	# root mounted read-write from the start
@@ -41,8 +43,13 @@ if [ -n "$GUI" ]; then
 	export QEXTRA
 	XEXTRA="${XEXTRA:+$XEXTRA }fb_width=${FB_W:-1280} fb_height=${FB_H:-800} fb_vga=1 input_in=/input_in"
 fi
+# TRUSTCACHE=FILE: a raw trust cache module XNU loads as its static trust cache (a full system: tools/x86/tcmerge.py of the OS
+# and cryptex trust caches, or AMFI kills hardened processes on shared-cache pages it cannot vouch for)
+if [ -n "$TRUSTCACHE" ]; then export TCFILE=$(realpath "$TRUSTCACHE"); XEXTRA="${XEXTRA:+$XEXTRA }trustcache=trustcache.bin"; else export TCFILE=; fi
+# CPUS=N: XNU on N CPUs (Linux CPUs 0..N-1); the guest gets one more for Linux's own work (the screen copy, input, console)
+[ "${CPUS:-1}" -gt 1 ] && export QSMP=$((CPUS + 1))
 KFILE=${KC_FILE:-../tahoe/kc_real.kc} KC=0 RAMDISK=$ROOTRD \
-XPARAMS="mode=2 image=kernel.development $ROOTP ram_mb=${RAM_MB:-256} cpus=1 kmax=0 idle_max=0 assert_fatal=1 monitor_cpu=-1 console_in=/console_in ${XEXTRA:+$XEXTRA }bootargs=\"${BOOTARGS:-rd=md0 -v}\"" \
+XPARAMS="mode=2 image=kernel.development $ROOTP ram_mb=${RAM_MB:-256} cpus=${CPUS:-1} kmax=0 idle_max=0 assert_fatal=1 monitor_cpu=-1 console_in=/console_in ${XEXTRA:+$XEXTRA }bootargs=\"${BOOTARGS:-rd=md0 -v}\"" \
 	./build.sh > /dev/null || { echo "INITRAMFS BUILD FAILED"; exit 1; }
 ./run-pause.sh
 echo "VM running, pid $(cat qemu.pid); console: python3 xnucons.py live | run CMD...; stop: kill \$(cat qemu.pid)"

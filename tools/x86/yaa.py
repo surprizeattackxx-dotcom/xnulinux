@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Stream the payloadv2 pbzx/YAA chunks of an Apple update asset zip.
 
-usage: yaa.py list  <zip> <index.tsv>
-       yaa.py grab  <zip> <outdir> <regex> [<regex> ...]   (extract matching regular files / symlinks)
+usage: yaa.py list  <zip|dir> <index.tsv>
+       yaa.py grab  <zip|dir> <outdir> <regex> [<regex> ...]   (extract matching regular files / symlinks)
+       yaa.py owners <zip|dir> <owners.tsv>  (entries not owned by root:wheel: path uid gid mode)
+       yaa.py tree  <zip|dir> <outdir>      (the whole system: dirs, files, symlinks, modes, mtimes; then the hardlink
+                                             groups of links.txt: '=path' starts a group, '+path' links to it)
+<zip|dir>: the update asset zip, or an extracted AssetData/payloadv2 directory holding payload.NNN.
 
 pbzx: 'pbzx' + u64 flags, then blocks of (u64 usize, u64 csize, data); csize==usize means stored, else xz.
 YAA entry: 'YAA1' + u16 header length (whole header incl. these 6 bytes), then fields: 3-char key + type char:
@@ -20,7 +24,7 @@ import zipfile
 
 def pbzx_stream(zf, names):
     for n in names:
-        with zf.open(n) as f:
+        with (zf.open(n) if zf else open(n, 'rb')) as f:
             if f.read(4) != b'pbzx':
                 raise SystemExit('bad pbzx in ' + n)
             f.read(8)
@@ -101,11 +105,99 @@ def entries(buf):
         yield e, blobs
 
 
+def copy_blobs(buf, blobs, o):
+    """Consume an entry's data blobs in order, writing only DAT (file contents) to o (None: discard)."""
+    for k, size in blobs:
+        if k != 'DAT' or o is None:
+            buf.skip(size)
+            continue
+        left = size
+        while left:
+            c = buf.read(min(left, 1 << 22))
+            if not c:
+                raise SystemExit('truncated data')
+            o.write(c)
+            left -= len(c)
+
+
+def tree(buf, outdir, links):
+    n = nf = 0
+    dirs = []
+    for e, blobs in entries(buf):
+        p = e.get('PAT', '')
+        t = e.get('TYP')
+        dst = os.path.join(outdir, p.lstrip('/')) if p else outdir
+        mode = e.get('MOD', 0o644) & 0o7777
+        if t == ord('D'):
+            os.makedirs(dst, exist_ok=True)
+            dirs.append((dst, mode, e.get('MTM')))
+            copy_blobs(buf, blobs, None)
+        elif t == ord('F'):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, 'wb') as o:
+                copy_blobs(buf, blobs, o)
+            os.chmod(dst, mode)
+            m = e.get('MTM')
+            if m:
+                s_, = struct.unpack('<Q', m[:8])
+                os.utime(dst, (s_, s_))
+            nf += 1
+        elif t == ord('L'):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(e.get('LNK', ''), dst)
+            copy_blobs(buf, blobs, None)
+        else:
+            print('skip', chr(t) if t else '?', p)
+            copy_blobs(buf, blobs, None)
+        n += 1
+        if n % 50000 == 0:
+            print(n, 'entries', buf.total >> 20, 'MiB', flush=True)
+    for d, mode, m in reversed(dirs):
+        os.chmod(d, mode | 0o700)	# keep owner-writable so the tree can be edited and removed
+        if m:
+            s_, = struct.unpack('<Q', m[:8])
+            os.utime(d, (s_, s_))
+    nl = 0
+    if links and os.path.exists(links):
+        head = None
+        for l in open(links, encoding='utf-8', errors='surrogateescape'):
+            l = l.rstrip('\n')
+            if l[:1] == '=':
+                head = os.path.join(outdir, l[1:])
+            elif l[:1] == '+' and head:
+                dst = os.path.join(outdir, l[1:])
+                if os.path.exists(head):
+                    if os.path.lexists(dst):
+                        os.unlink(dst)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.link(head, dst)
+                    nl += 1
+    print('entries', n, 'files', nf, 'hardlinks', nl)
+
+
 def main():
     mode, zpath = sys.argv[1], sys.argv[2]
-    zf = zipfile.ZipFile(zpath)
-    names = sorted(n for n in zf.namelist() if re.search(r'AssetData/payloadv2/payload\.\d+$', n))
+    if os.path.isdir(zpath):
+        zf, links = None, os.path.join(zpath, 'links.txt')
+        names = sorted(os.path.join(zpath, n) for n in os.listdir(zpath) if re.fullmatch(r'payload\.\d+', n))
+    else:
+        zf, links = zipfile.ZipFile(zpath), None
+        names = sorted(n for n in zf.namelist() if re.search(r'AssetData/payloadv2/payload\.\d+$', n))
     buf = Buf(pbzx_stream(zf, names))
+    if mode == 'tree':
+        tree(buf, sys.argv[3], links)
+        return
+    if mode == 'owners':
+        # every entry not owned by root:wheel: path, uid, gid, mode (octal) -- mkhfsplus.py --owners applies them
+        with open(sys.argv[3], 'w') as out:
+            for e, blobs in entries(buf):
+                copy_blobs(buf, blobs, None)
+                u, g = e.get('UID', 0), e.get('GID', 0)
+                if u or g:
+                    out.write('%s\t%d\t%d\t%o\n' % (e.get('PAT', ''), u, g, e.get('MOD', 0) & 0o7777))
+        return
     n = 0
     if mode == 'list':
         out = open(sys.argv[3], 'w')
@@ -136,13 +228,7 @@ def main():
                     buf.skip(size)
                 else:
                     with open(dst, 'wb') as o:
-                        left = size
-                        while left:
-                            c = buf.read(min(left, 1 << 22))
-                            if not c:
-                                break
-                            o.write(c)
-                            left -= len(c)
+                        copy_blobs(buf, blobs, o)
                     print('extracted', p, size, flush=True)
             else:
                 buf.skip(size)

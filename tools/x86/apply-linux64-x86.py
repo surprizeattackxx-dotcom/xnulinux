@@ -27,6 +27,25 @@ def edit(rel, old, new):
     print("patched", rel)
 
 
+FILES = os.path.join(os.path.dirname(os.path.realpath(__file__)), "xnu-files")
+if not os.path.isdir(FILES):
+    FILES = "/home/deck/Documents/Default Project/xnulinux/tools/x86/xnu-files"
+
+
+def put(rel):
+    """Install a whole new file (tools/x86/xnu-files/REL) into the tree, when missing or different."""
+    with open(os.path.join(FILES, rel), "rb") as f:
+        data = f.read()
+    path = os.path.join(TREE, rel)
+    if os.path.exists(path) and open(path, "rb").read() == data:
+        print("already applied", rel)
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    print("installed", rel)
+
+
 # ---------------------------------------------------------------- i386_init.c
 edit("osfmk/i386/i386_init.c",
      "#include <libkern/kernel_mach_header.h>\n#include <mach/dyld_kernel_fixups.h>\n",
@@ -732,6 +751,23 @@ edit("osfmk/i386/trap.c",
      "\t\t\t\t    cpu_number(), thread_tid(current_thread()), (unsigned long long)get_cr3_raw(),\n"
      "\t\t\t\t    (unsigned long long)current_cpu_datap()->cpu_task_cr3, (unsigned long long)current_cpu_datap()->cpu_active_cr3,\n"
      "\t\t\t\t    (unsigned long long)current_task()->map->pmap->pm_cr3, (unsigned long long)current_task()->map->pmap->pm_ucr3);\n"
+     "\t\t\t\t/* the dyld shared cache's slide: rip - 0x7ff800000000 - slide is an offset into the cache's .map */\n"
+     "\t\t\t\tprintf(\"l64 user exc dsc slide %llx\\n\", (unsigned long long)current_task()->task_shared_region_slide);\n"
+     "\t\t\t\t{\t/* return addresses up the frame-pointer chain (user stack, copyin) */\n"
+     "\t\t\t\t\tuint64_t l64fp = l64r->rbp, l64fr[2];\n"
+     "\t\t\t\t\tchar l64bt[16 * 17 + 1];\n"
+     "\t\t\t\t\tint l64n = 0, l64o = 0;\n"
+     "\t\t\t\t\twhile (l64n < 16 && l64fp && !(l64fp & 7) && copyin((user_addr_t)l64fp, l64fr, sizeof(l64fr)) == 0) {\n"
+     "\t\t\t\t\t\tl64o += snprintf(l64bt + l64o, sizeof(l64bt) - l64o, \" %llx\", (unsigned long long)l64fr[1]);\n"
+     "\t\t\t\t\t\tif (l64fr[0] <= l64fp) {\n"
+     "\t\t\t\t\t\t\tbreak;\n"
+     "\t\t\t\t\t\t}\n"
+     "\t\t\t\t\t\tl64fp = l64fr[0];\n"
+     "\t\t\t\t\t\tl64n++;\n"
+     "\t\t\t\t\t}\n"
+     "\t\t\t\t\tl64bt[l64o] = 0;\n"
+     "\t\t\t\t\tprintf(\"l64 user exc bt%s\\n\", l64bt);\n"
+     "\t\t\t\t}\n"
      "\t\t\t\t{\n"
      "\t\t\t\t\tvm_map_t l64m = current_map();\t/* unlocked: a diagnostic in a process about to crash */\n"
      "\t\t\t\t\tunsigned char l64b[96];\n"
@@ -1007,6 +1043,18 @@ edit("bsd/dev/memdev.c",
      "\n"
      "\t/* blocks for the host's I/O: out of the TLB-shootdown set meanwhile (seen: CPU 1 64 s in a disk read while CPU 0 spun\n\t * in pmap_flush_tlbs for its ack with Linux interrupts off on its CPU, \"IPI timeout ... @pmap.c:3123\") */\n\textern unsigned long linux64_x86_call_away(enum linux64_call call, unsigned long a1, unsigned long a2);\n\t(void)linux64_x86_call_away(LINUX64_CALL_RAMDISK_RW, (unsigned long)&q, 0);\n"
      "\treturn (long)q.result;\n"
+     "}\n"
+     "\n"
+     "/* XNU's writes reach the host file through the host's page cache: flush it to stable storage on sync(2) and\n"
+     " * DKIOCSYNCHRONIZE, or a host crash (or a killed VM) loses metadata the guest believes is on disk */\n"
+     "void mdev_host_sync(void);\n"
+     "void\n"
+     "mdev_host_sync(void)\n"
+     "{\n"
+     "\tif (linux64_hook) {\n"
+     "\t\textern unsigned long linux64_x86_call_away(enum linux64_call call, unsigned long a1, unsigned long a2);\n"
+     "\t\t(void)linux64_x86_call_away(LINUX64_CALL_RAMDISK_SYNC, 0, 0);\n"
+     "\t}\n"
      "}\n")
 
 edit("bsd/dev/memdev.c",
@@ -1088,10 +1136,6 @@ edit("bsd/dev/memdev.c",
      "\tsize &= ~0xfffULL;\n"
      "\tif (!size) {\n"
      "\t\treturn;\n"
-     "\t}\n"
-     "\tif (size > 0xfffff000ULL) {\n"
-     "\t\tprintf(\"linux64: host disk is %llu bytes, md handles 4 GiB at most; using the first 4 GiB\\n\", size);\n"
-     "\t\tsize = 0xfffff000ULL;\n"
      "\t}\n"
      "\t/* a base page that overlaps no memory md: page 1 (host devices never use mdBase) */\n"
      "\tdev = mdevadd(-1, 1, (unsigned int)(size >> 12), 0);\n"
@@ -1565,5 +1609,51 @@ edit("osfmk/i386/locks_i386.c",
      "\t}\n"
      "\thas_lock_pv = cpuid_vmm_present() &&\n")
 
+
+# md sizes in 64 bits: mdSize (4 KiB pages) was uint32_t and every `mdSize << 12` was 32-bit arithmetic, so a disk of 4 GiB
+# or more wrapped (the host disk used to be capped at 4 GiB for that). A full-system work disk needs more.
+edit("bsd/dev/memdev.c",
+     "\tuint32_t        mdSize;         /* size in pages (pages are assumed to be 4K). Multiply by 4096 to find actual size. */\n",
+     MARK + "\tuint64_t        mdSize;         /* size in pages (pages are assumed to be 4K). Multiply by 4096 to find actual size. */\n")
+
+# flush the host disk on DKIOCSYNCHRONIZE (F_FULLFSYNC, unmount) and sync(2): mdev_host_sync (memdev edit above)
+edit("bsd/dev/memdev.c",
+     "\tcase DKIOCGETBLOCKSIZE:\n",
+     MARK +
+     "\tcase DKIOCSYNCHRONIZE:\n"
+     "\tcase DKIOCSYNCHRONIZECACHE:\n"
+     "\t\tif (!(mdev[devid].mdFlags & mdHost)) {\n"
+     "\t\t\treturn ENOTTY;\n"
+     "\t\t}\n"
+     "\t\tmdev_host_sync();\n"
+     "\t\treturn 0;\n"
+     "\n"
+     "\tcase DKIOCGETBLOCKSIZE:\n")
+edit("bsd/vfs/vfs_syscalls.c",
+     "\tvfs_iterate(LK_NOWAIT, sync_callback, NULL);\n\n\tif (print_vmpage_stat) {\n",
+     MARK +
+     "\tvfs_iterate(LK_NOWAIT, sync_callback, NULL);\n"
+     "#if defined(__x86_64__)\n"
+     "\t{\n"
+     "\t\textern void mdev_host_sync(void);\t/* hosted: the host disk file to stable storage */\n"
+     "\t\tmdev_host_sync();\n"
+     "\t}\n"
+     "#endif\n"
+     "\n\tif (print_vmpage_stat) {\n")
+
+# ---------------------------------------------------------------- the kernel firehose buffer (os_log)
+# The link used a stub libfirehose_kernel (build-firehose-stub.sh) whose __firehose_buffer_create returns a 0-byte buffer.
+# The full system's logd maps the kernel's buffer and stops on that ("BUG IN LIBDISPATCH: Unexpected kernel buffer size",
+# ud2), three times, and launchd's death of logd panics XNU. Build Apple's own kernel side instead: libdispatch's
+# src/firehose/firehose_buffer.c under KERNEL (libdispatch-1542.100.32, APSL), into libkern. The kernel then defines
+# every symbol the stub archive has, so the archive's member is never pulled in.
+for _f in ("firehose_buffer.c", "firehose_buffer_internal.h", "firehose_inline_internal.h"):
+    put("libkern/firehose/" + _f)
+# the real kernel declarations (the earlier stand-in fixed the chunk count and lacked the hooks the buffer calls)
+put("EXTERNAL_HEADERS/os/firehose_buffer_private.h")
+edit("libkern/conf/files",
+     "libkern/gen/OSAtomicOperations.c\t\t\tstandard\n",
+     MARK.replace("/*", "#").replace(" */", "") + "libkern/firehose/firehose_buffer.c\t\t\tstandard\n"
+     "libkern/gen/OSAtomicOperations.c\t\t\tstandard\n")
 
 print("x86 LINUX64 machine layer applied")

@@ -1394,6 +1394,25 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 }
 EXPORT_SYMBOL(fki_file_pwrite);
 
+static void fki_file_sync_thunk(void *p)
+{
+	struct fki_file_args *a = p;
+
+	a->ret = vfs_fsync(a->file, 0);
+}
+
+/* Flush a host file to stable storage (fsync), from inside fki_enter() like fki_file_rw: 0 or -errno. */
+long fki_file_sync(void *file)
+{
+	struct fki_file_args a = { file, 0, NULL, 0, 0, -EIO };
+
+	if (!file)
+		return -EBADF;
+	fki_linux_runs(fki_file_sync_thunk, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_file_sync);
+
 void fki_file_close(void *file)
 {
 	if (file)

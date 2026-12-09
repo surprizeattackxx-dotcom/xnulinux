@@ -1124,6 +1124,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		else q->result = fki_file_rw(hd_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
 		return 0;
 	}
+	if (call == LINUX64_CALL_RAMDISK_SYNC) {		/* XNU sync(2) / DKIOCSYNCHRONIZE: the host disk's dirty pages to stable storage */
+		if (hd_file && hostdisk_rw) (void)fki_file_sync(hd_file);
+		return 0;
+	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE) {		/* XNU console bytes (/dev/console): line-buffered into the host log */
 		static char line[1000]; static unsigned n;
 		const char *b = (const char *)a1; unsigned long i;
@@ -1633,8 +1637,10 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 
 		fki_random(x86_seed, sizeof(x86_seed));
 		u64_t off_rd = (off_dt + 0x10000 + 0xfff) & ~0xfffULL;	/* the root RAM disk follows the device tree (page aligned) */
+		/* the static trust cache segment (trust_cache_offsets_t { 1, 8 } + the module) follows the RAM disk */
+		u64_t off_tc = (off_rd + rd_size + 0xfff) & ~0xfffULL;
 
-		adt_node(&a, 7 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
+		adt_node(&a, 7 + (preboot_uuid ? 1 : 0), (rd_size || tc_size) ? 1 : 0);	/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
 		/* kern.bootuuid (IOGetBootUUID) reads /chosen boot-uuid, as a bootloader passes it; libignition gives up without it */
 		adt_prop_str(&a, "boot-uuid", boot_uuid ? boot_uuid : "368C57E1-2C56-4EE3-8238-AA5CA2E8187D");
@@ -1652,12 +1658,16 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 			adt_prop(&a, "nvram-bank-count", &bank_count, sizeof(bank_count));
 			adt_prop(&a, "nvram-current-bank", &bank_current, sizeof(bank_current));
 		}
-		if (rd_size) {
+		if (rd_size || tc_size) {
 			u64_t rdp[2] = { phys + off_rd, rd_size };
+			u64_t tcp[2] = { phys + off_tc, TC_SEG_SIZE };
 
-			adt_node(&a, 2, 0);			/* /chosen/memory-map: IOKitBSDInit turns RAMDisk into /dev/md0 */
+			/* /chosen/memory-map: IOKitBSDInit turns RAMDisk into /dev/md0; load_static_trust_cache() reads TrustCache
+			 * (a full system needs the OS and cryptex trust caches, or AMFI kills hardened processes on shared-cache pages) */
+			adt_node(&a, 1 + (rd_size ? 1 : 0) + (tc_size ? 1 : 0), 0);
 			adt_prop_str(&a, "name", "memory-map");
-			adt_prop(&a, "RAMDisk", rdp, sizeof(rdp));
+			if (rd_size) adt_prop(&a, "RAMDisk", rdp, sizeof(rdp));
+			if (tc_size) adt_prop(&a, "TrustCache", tcp, sizeof(tcp));
 		}
 		adt_node(&a, 2, 1);				/* /efi */
 		adt_prop_str(&a, "name", "efi");
@@ -1697,6 +1707,15 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 			logkv("xnu: x86 root RAM disk phys", phys + off_rd);
 			logkv("xnu: x86 root RAM disk bytes", rd_size);
 		}
+		if (tc_size) {
+			unsigned int hdr[2] = { 1, 8 };
+
+			if (off_tc + TC_SEG_SIZE + 0x100000 > size) { logs("xnu: x86 trust cache does not fit the DRAM block"); return 0; }
+			x_memcpy(base_va + off_tc, hdr, sizeof(hdr));
+			x_memcpy(base_va + off_tc + 8, tc_data, tc_size);
+			ba->ksize = (u32)(((off_tc + TC_SEG_SIZE + 0xfff) & ~0xfffULL) - image_off);
+			logkv("xnu: x86 static trust cache bytes", tc_size);
+		}
 		if (FB_SIZE) {
 			/*
 			 * The display: a boot framebuffer as boot.efi leaves the GOP one (boot_args Video, 32 bpp), 2 MiB aligned
@@ -1704,7 +1723,7 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 			 * IOLinux64Platform publishes it as the "display" nub IONDRVSupport's IONDRVFramebuffer drives (IOBootNDRV);
 			 * fb_dump copies it to a host file.
 			 */
-			u64_t end = rd_size ? off_rd + rd_size : off_dt + adt_size(&a);
+			u64_t end = tc_size ? off_tc + TC_SEG_SIZE : rd_size ? off_rd + rd_size : off_dt + adt_size(&a);
 			u64_t off_fb = (end + 0x1fffffULL) & ~0x1fffffULL;
 
 			if (off_fb + FB_SIZE + 0x1000000 > size) { logs("xnu: x86 framebuffer does not fit the DRAM block"); return 0; }

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """mkhfsplus.py - build a plain HFS+ (TN1150) disk image from a directory tree.
 
-Usage: mkhfsplus.py SRC_DIR OUT_IMAGE [--name 'Macintosh HD'] [--extra-mb N] [--no-check]
+Usage: mkhfsplus.py SRC_DIR OUT_IMAGE [--name 'Macintosh HD'] [--extra-mb N] [--no-check] [--owners TSV]
        mkhfsplus.py --check-only SRC_DIR IMAGE
 
 Stdlib only.  The volume starts at byte 0 (no partition map), volume header at
 offset 1024, alternate header at size-1024.  4096-byte allocation blocks, no
 journal, every file allocated as ONE contiguous extent (extents-overflow B-tree
-is present but empty).  uid/gid forced to 0, mode = st_mode & 07777 + S_IFMT.
+is present but empty).  uid/gid 0, except paths listed in --owners TSV (path relative to SRC_DIR, uid, gid: e.g.
+yaa.py owners output, the service accounts' directories of a full system); mode = st_mode & 07777 + S_IFMT.
 Hard links are copied as separate files; xattrs/ACLs/resource forks/flags are
 not preserved.  The image is sparse-friendly (zero areas are never written).
 
@@ -176,21 +177,24 @@ def fork(size, blocks, start, clump=0):
     return struct.pack('>QII', size, clump, blocks) + ext + bytes(56)
 
 
-def bsd_info(mode, special):
-    return struct.pack('>IIBBHI', 0, 0, 0, 0, mode, special)
+OWNERS = {}  # path relative to SRC_DIR (bytes) -> (uid, gid), from --owners
 
 
-def folder_rec(cnid, valence, mtime, mode):
+def bsd_info(mode, special, owner=(0, 0)):
+    return struct.pack('>IIBBHI', owner[0], owner[1], 0, 0, mode, special)
+
+
+def folder_rec(cnid, valence, mtime, mode, owner=(0, 0)):
     d = hfs_date(mtime)
     return (struct.pack('>HHII5I', K_FOLDER, 0x0002, valence, cnid, d, d, d, d, 0) +
-            bsd_info(stat.S_IFDIR | (mode & 0o7777), 0) + bytes(16) + bytes(16) +
+            bsd_info(stat.S_IFDIR | (mode & 0o7777), 0, owner) + bytes(16) + bytes(16) +
             struct.pack('>II', 0, 0))
 
 
-def file_rec(cnid, mtime, mode, special, ftype, creator, size, start, blocks):
+def file_rec(cnid, mtime, mode, special, ftype, creator, size, start, blocks, owner=(0, 0)):
     d = hfs_date(mtime)
     return (struct.pack('>HHII5I', K_FILE, 0x0002, 0, cnid, d, d, d, d, 0) +
-            bsd_info(mode, special) +
+            bsd_info(mode, special, owner) +
             ftype + creator + struct.pack('>HIH', 0, 0, 0) + bytes(16) +
             struct.pack('>II', 0, 0) +
             fork(size, blocks, start) + fork(0, 0, 0))
@@ -204,7 +208,7 @@ def thread_rec(kind, parent, units):
 # ------------------------------------------------------------------ scan
 class Entry:
     __slots__ = ('cnid', 'parent', 'name', 'units', 'kind', 'mode', 'size',
-                 'path', 'mtime', 'target', 'children', 'start', 'blocks', 'rdev')
+                 'path', 'mtime', 'target', 'children', 'start', 'blocks', 'rdev', 'rel')
 
 
 def scan(src, warnings):
@@ -227,6 +231,7 @@ def scan(src, warnings):
         e.units = disk_name(nm)
         if len(e.units) > 255:
             raise SystemExit('name too long (>255 UTF-16 units): %r' % path)
+        e.rel = os.path.relpath(path, os.fsencode(src)) if OWNERS else None
         e.mtime = st.st_mtime
         e.mode = st.st_mode
         e.size = st.st_size
@@ -289,21 +294,22 @@ def build_catalog(root, ents, volname_units, extents, slack):
     for e in allents:
         units = e.units if e is not root else volname_units
         kb = cat_key(e.parent, units)
+        ow = OWNERS.get(getattr(e, 'rel', None), (0, 0)) if e is not root else (0, 0)
         if e.kind == 'dir':
-            body = folder_rec(e.cnid, e.children, e.mtime, e.mode & 0o7777)
+            body = folder_rec(e.cnid, e.children, e.mtime, e.mode & 0o7777, ow)
             tk = K_FTHREAD
         else:
             st_, bl_ = extents.get(e.cnid, (0, 0))
             if e.kind == 'lnk':
                 body = file_rec(e.cnid, e.mtime, stat.S_IFLNK | (e.mode & 0o7777), 1,
-                                b'slnk', b'rhap', e.size, st_, bl_)
+                                b'slnk', b'rhap', e.size, st_, bl_, ow)
             elif e.kind == 'dev':
                 fm = stat.S_IFMT(e.mode) | (e.mode & 0o7777)
                 body = file_rec(e.cnid, e.mtime, fm, e.rdev & 0xFFFFFFFF,
-                                b'\0\0\0\0', b'\0\0\0\0', 0, 0, 0)
+                                b'\0\0\0\0', b'\0\0\0\0', 0, 0, 0, ow)
             else:
                 body = file_rec(e.cnid, e.mtime, stat.S_IFREG | (e.mode & 0o7777), 1,
-                                b'\0\0\0\0', b'\0\0\0\0', e.size, st_, bl_)
+                                b'\0\0\0\0', b'\0\0\0\0', e.size, st_, bl_, ow)
             tk = K_FILETHREAD
         items.append((e.parent, fold(units), kb, kb + body))
         tkb = cat_key(e.cnid, [])
@@ -424,11 +430,21 @@ def build(src, out, volname='Macintosh HD', extra_mb=0):
                 continue
             if not e.blocks:
                 continue
-            with open(e.path, 'rb') as sf:
-                n = os.fstat(sf.fileno()).st_size
-                if n != e.size:
-                    raise SystemExit('file changed during build: %r' % e.path)
-                _copy(sf.fileno(), dst, n, e.start * BLOCK)
+            mode = None
+            if not os.access(e.path, os.R_OK):
+                # Apple ships a few files the owner cannot read (usr/sbin/visudo is 0111): read access just for the copy,
+                # the image keeps the recorded mode
+                mode = os.lstat(e.path).st_mode & 0o7777
+                os.chmod(e.path, mode | 0o400)
+            try:
+                with open(e.path, 'rb') as sf:
+                    n = os.fstat(sf.fileno()).st_size
+                    if n != e.size:
+                        raise SystemExit('file changed during build: %r' % e.path)
+                    _copy(sf.fileno(), dst, n, e.start * BLOCK)
+            finally:
+                if mode is not None:
+                    os.chmod(e.path, mode)
     nsym = sum(1 for e in ents if e.kind == 'lnk')
     nreg = sum(1 for e in ents if e.kind == 'file')
     stats = dict(files=nreg, dirs=ndirs, symlinks=nsym, size=size, total_blocks=total,
@@ -679,7 +695,7 @@ def check_image(path, source_dir, verbose=True):
                 err('duplicate cnid %d' % cnid)
             if not flags & 2:
                 err('thread-exists flag missing on %d' % cnid)
-            if own or grp:
+            if (own or grp) and not OWNERS:
                 err('nonzero owner on %d' % cnid)
             recs[cnid] = rec
             children.setdefault(par, []).append((name, cnid))
@@ -810,12 +826,20 @@ def check_image(path, source_dir, verbose=True):
                     h1.update(ch)
                     n -= len(ch)
                     left -= len(ch)
-            with open(sp, 'rb') as sf:
-                while True:
-                    ch = sf.read(8 << 20)
-                    if not ch:
-                        break
-                    h2.update(ch)
+            mode = None
+            if not os.access(sp, os.R_OK):  # owner-unreadable source (see build): read access just for the hash
+                mode = os.lstat(sp).st_mode & 0o7777
+                os.chmod(sp, mode | 0o400)
+            try:
+                with open(sp, 'rb') as sf:
+                    while True:
+                        ch = sf.read(8 << 20)
+                        if not ch:
+                            break
+                        h2.update(ch)
+            finally:
+                if mode is not None:
+                    os.chmod(sp, mode)
             if h1.digest() != h2.digest():
                 err('content mismatch %r' % p)
             hashed += 1
@@ -884,6 +908,12 @@ def main(argv):
             i += 1
         elif a == '--no-check':
             check = False
+        elif a == '--owners':
+            for ln in open(args[i + 1], 'rb'):
+                f = ln.rstrip(b'\n').split(b'\t')
+                if len(f) >= 3:
+                    OWNERS[os.path.normpath(f[0])] = (int(f[1]), int(f[2]))
+            i += 1
         elif a == '--check-only':
             only = True
         else:
