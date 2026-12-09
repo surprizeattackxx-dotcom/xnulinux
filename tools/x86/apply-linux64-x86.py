@@ -59,13 +59,15 @@ edit("osfmk/i386/i386_init.c",
      "\tstruct linux64_assert_info a = { file, line, expr };\n"
      "\tlinux64_call(LINUX64_CALL_ASSERT, &a);\n"
      "}\n\n"
-     "/* LINUX64: secondary CPUs are not started until the APIC-id to Linux-cpu map is in place. */\n"
+     "/* LINUX64: a secondary CPU. xnu.ko's thread for it enters here (start_cpu: LINUX64_CALL_CPU_START) on the kernel page\n"
+     " * tables; it takes vstart's AP path with its cpu number from cpu_data (the LAPIC is Linux's: no APIC id to look up). */\n"
+     "static int linux64_ap_cpu[LINUX64_CPU_SLOTS];\n"
      "void linux64_cpu_entry(cpu_data_t *cpu_data_ptr);\n"
      "void\n"
      "linux64_cpu_entry(cpu_data_t *cpu_data_ptr)\n"
      "{\n"
-     "\t(void)cpu_data_ptr;\n"
-     "\tpanic(\"LINUX64: x86 secondary CPU entry is not implemented\");\n"
+     "\tlinux64_ap_cpu[linux64_cpu_slot()] = cpu_data_ptr->cpu_number;\n"
+     "\tvstart(0);\n"
      "}\n\n"
      "__attribute__((noreturn))\nvoid\nvstart(vm_offset_t boot_args_start)\n")
 
@@ -158,6 +160,10 @@ edit("osfmk/i386/machine_routines.c",
      "\tif (linux64_hook) {\n"
      "\t\t/* Hardware IF stays clear: Linux takes interrupts only during an upcall. */\n"
      "\t\tistate = (LINUX64_VINT != 0);\n"
+     "\t\t" + "/* LINUX64-X86 */ " + "if (enable && !istate && linux64_ipi_pending[linux64_cpu_slot()]) {\n"
+     "\t\t\textern void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
+     "\t\t\tlinux64_x86_ipi_take(NULL);\t\t/* an IPI that arrived while interrupts were off */\n"
+     "\t\t}\n"
      "\t\tLINUX64_VINT = (enable != FALSE);\n"
      "\t\tif (enable && get_preemption_level() == 0 && (*ast_pending() & AST_URGENT)) {\n"
      "\t\t\t/* real hardware enters ast_taken_kernel() through an interrupt gate, i.e. with interrupts off */\n"
@@ -275,11 +281,19 @@ edit("osfmk/i386/pmCPU.c",
      "\t\tuint64_t deadline = my_cpu->rtclock_timer.deadline;\n"
      "\t\t/* x86 mach_absolute_time is in nanoseconds (an earlier /1000 made every idle sleep 1000x too short: ~10k wakeups/s) */\n"
      "\t\tuint64_t ns = deadline > ctime ? deadline - ctime : 0;\n"
-     "\t\tif (linux64_call2(LINUX64_CALL_IDLE, ns,\n"
-     "\t\t    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]))\n"
+     "\t\t/* as a halted CPU does: out of the active set while idle (TLB shootdowns skip it and are caught up by\n"
+     "\t\t * MARK_CPU_ACTIVE), then the IPIs that woke it */\n"
+     "\t\tMARK_CPU_IDLE(cnum);\n"
+     "\t\tlong idle_r = linux64_call2(LINUX64_CALL_IDLE, ns,\n"
+     "\t\t    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);\n"
+     "\t\tMARK_CPU_ACTIVE(cnum);\n"
+     "\t\t{\n"
+     "\t\t\textern void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
+     "\t\t\tlinux64_x86_ipi_take(NULL);\n"
+     "\t\t}\n"
+     "\t\tif (idle_r)\n"
      "\t\t\treturn;\n"
      "\t\tif (ns == 0) {\n"
-     "\t\t\tlinux64_ipi_pending[linux64_cpu_slot()] = 0;\n"
      "\t\t\tlinux64_count(LINUX64_CTR_RTCLOCK);\n"
      "\t\t\trtclock_intr(NULL);\n"
      "\t\t}\n"
@@ -601,6 +615,10 @@ edit("osfmk/i386/trap.c",
      "\tipl = get_preemption_level();\n\n" + MARK +
      "\tif (linux64_hook) {\n"
      "\t\tlinux64_call2(LINUX64_CALL_PREEMPTED, user_mode ? 0 : 1, (unsigned long)interrupt_num);\n"
+     "\t\t" + "/* LINUX64-X86 */ " + "{\n"
+     "\t\t\textern void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
+     "\t\t\tlinux64_x86_ipi_take(state);\t/* the host interrupt may have been another CPU's kick */\n"
+     "\t\t}\n"
      "\t\tif (mach_absolute_time() >= cdp->rtclock_timer.deadline) {\n"
      "\t\t\trtclock_intr(state);\n"
      "\t\t}\n"
@@ -710,6 +728,29 @@ edit("osfmk/i386/trap.c",
      "\t\t\t\t    (unsigned long long)l64r->isf.rsp, (unsigned long long)code, (unsigned long long)subcode);\n"
      "\t\t\t\tprintf(\"l64 user regs rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx r12 %llx r13 %llx r14 %llx r15 %llx\\n\",\n"
      "\t\t\t\t    l64r->rax, l64r->rbx, l64r->rcx, l64r->rdx, l64r->rsi, l64r->rdi, l64r->rbp, l64r->r12, l64r->r13, l64r->r14, l64r->r15);\n"
+     "\t\t\t\tprintf(\"l64 user exc cpu %d tid %llu cr3 %llx task_cr3 %llx active_cr3 %llx pmap cr3 %llx ucr3 %llx\\n\",\n"
+     "\t\t\t\t    cpu_number(), thread_tid(current_thread()), (unsigned long long)get_cr3_raw(),\n"
+     "\t\t\t\t    (unsigned long long)current_cpu_datap()->cpu_task_cr3, (unsigned long long)current_cpu_datap()->cpu_active_cr3,\n"
+     "\t\t\t\t    (unsigned long long)current_task()->map->pmap->pm_cr3, (unsigned long long)current_task()->map->pmap->pm_ucr3);\n"
+     "\t\t\t\t{\n"
+     "\t\t\t\t\tvm_map_t l64m = current_map();\t/* unlocked: a diagnostic in a process about to crash */\n"
+     "\t\t\t\t\tunsigned char l64b[96];\n"
+     "\t\t\t\t\textern char *commPagePtr64;\n"
+     "\t\t\t\t\tif (commPagePtr64) {\t/* the 64-bit commpage (the kernel's copy of what user space maps) */\n"
+     "\t\t\t\t\t\tmemcpy(l64b, commPagePtr64, sizeof(l64b));\n"
+     "\t\t\t\t\t\tchar l64h[2 * sizeof(l64b) + 1];\n"
+     "\t\t\t\t\t\tfor (unsigned l64i = 0; l64i < sizeof(l64b); l64i++) {\n"
+     "\t\t\t\t\t\t\tl64h[2 * l64i] = \"0123456789abcdef\"[l64b[l64i] >> 4];\n"
+     "\t\t\t\t\t\t\tl64h[2 * l64i + 1] = \"0123456789abcdef\"[l64b[l64i] & 15];\n"
+     "\t\t\t\t\t\t}\n"
+     "\t\t\t\t\t\tl64h[2 * sizeof(l64b)] = 0;\n"
+     "\t\t\t\t\t\tprintf(\"l64 user exc commpage: %s\\n\", l64h);\n"
+     "\t\t\t\t\t}\n"
+     "\t\t\t\t\tvm_map_entry_t l64e = vm_map_lookup(l64m, (vm_map_address_t)vaddr);\n"
+     "\t\t\t\t\tprintf(\"l64 user exc map: entry %s [%llx-%llx) prot %x\\n\", l64e ? \"found\" : \"NONE\",\n"
+     "\t\t\t\t\t    l64e ? (unsigned long long)l64e->vme_start : 0ULL, l64e ? (unsigned long long)l64e->vme_end : 0ULL,\n"
+     "\t\t\t\t\t    l64e ? (unsigned)l64e->protection : 0);\n"
+     "\t\t\t\t}\n"
      "\t\t\t}\n\t\t}\n"
      "\t\ti386_exception(exc, code, subcode);\n")
 
@@ -796,7 +837,7 @@ edit("osfmk/i386/acpi.c",
      "#include <i386/pmap.h>\n" + MARK + "#include <linux64/linux64.h>\n")
 edit("osfmk/i386/acpi.c",
      "\tuint64_t rsdp_physaddr;\n\n\trsdp_physaddr = efi_get_rsdp_physaddr();\n\tif (__improbable(rsdp_physaddr == 0)) {\n\t\tDBG(\"acpi_count_enabled_logical_processors:",
-     "\tuint64_t rsdp_physaddr;\n\n" + MARK + "\tif (linux64_hook) {\n\t\treturn 1;\t/* one CPU until the host exposes more */\n\t}\n\n\trsdp_physaddr = efi_get_rsdp_physaddr();\n\tif (__improbable(rsdp_physaddr == 0)) {\n\t\tDBG(\"acpi_count_enabled_logical_processors:")
+     "\tuint64_t rsdp_physaddr;\n\n" + MARK + "\tif (linux64_hook) {\n\t\t/* the host's CPU count (xnu.ko's /chosen linux64-cpus): per-CPU areas and max_cpus are sized from this */\n\t\tDTEntry chosen;\n\t\tvoid const *prop;\n\t\tunsigned int size;\n\n\t\tif (SecureDTLookupEntry(NULL, \"/chosen\", &chosen) == kSuccess &&\n\t\t    SecureDTGetProperty(chosen, \"linux64-cpus\", &prop, &size) == kSuccess && size == sizeof(uint32_t) &&\n\t\t    *(uint32_t const *)prop >= 1) {\n\t\t\treturn *(uint32_t const *)prop;\n\t\t}\n\t\treturn 1;\n\t}\n\n\trsdp_physaddr = efi_get_rsdp_physaddr();\n\tif (__improbable(rsdp_physaddr == 0)) {\n\t\tDBG(\"acpi_count_enabled_logical_processors:")
 
 # ------------------------------------------------------------------- kalloc.c
 # A hosted kernel is a bare Mach-O (no kernelcache), which PE_get_primary_kc_format() reports as Dynamic; kalloc_type_view_parse()
@@ -894,7 +935,7 @@ edit("iokit/Kernel/IOPlatformExpert.cpp",
      MARK +
      "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
      "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n/* hw.machine (uname -m) and hw.model, as an Intel Mac reports them */\nbool\nIOLinux64Platform::getMachineName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"x86_64\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getModelName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
-     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus) */\n\tml_set_max_cpus(1);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n" + PLATFORM_START_TAIL + "\n"
+     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus).\n\t * xnu.ko's /chosen linux64-cpus; this runs before linux64_x86_start_cpus() starts them, and only the first value counts. */\n\tunsigned int ncpu = 1;\n\tif (IORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane)) {\n\t\tOSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-cpus\"));\n\t\tif (d && d->getLength() == sizeof(uint32_t) && *(const uint32_t *)d->getBytesNoCopy() >= 1) {\n\t\t\tncpu = *(const uint32_t *)d->getBytesNoCopy();\n\t\t}\n\t\tchosen->release();\n\t}\n\tml_set_max_cpus(ncpu);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n" + PLATFORM_START_TAIL + "\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
@@ -1232,5 +1273,265 @@ edit("iokit/Kernel/IOUserClient.cpp",
      "OSObject *\nIOUserClient::copyClientEntitlement( task_t task,\n",
      MARK + "extern \"C\" boolean_t linux64_hid_grant(proc_t proc, const char *entitlement);\t/* IOKitBSDInit.cpp */\n\n"
      "OSObject *\nIOUserClient::copyClientEntitlement( task_t task,\n")
+
+# ------------------------------------------------------------------- SMP: secondary CPUs and IPIs
+# A secondary CPU is a kernel thread xnu.ko made on Linux CPU n before XNU ran. start_cpu() asks the host to start it
+# (LINUX64_CALL_CPU_START, a1 = the CPU's "LAPIC id" = its Linux cpu, a2 = its cpu_data) instead of INIT/SIPI; the thread
+# enters linux64_cpu_entry -> vstart's AP path -> i386_init_slave. An IPI is a flag in the target's slot plus
+# LINUX64_CALL_IPI, which kicks that Linux CPU out of idle (or interrupts its user code: the vector reaches interrupt() as a
+# host interrupt). The target runs cpu_signal_handler() where its interrupts come back on (ml_set_interrupts_enabled) and
+# after a host interrupt from user mode. Spin waits in XNU poll their cross-calls themselves (cpu_signal_handler(NULL)).
+edit("osfmk/i386/i386_init.c",
+     "\t\t/* Find our logical cpu number */\n\t\tcpu = lapic_to_cpu[lapic_safe_apicid()];\n",
+     "\t\t/* Find our logical cpu number */\n"
+     "\t\t" + "/* LINUX64-X86 */ " + "cpu = linux64_hook ? linux64_ap_cpu[linux64_cpu_slot()] : lapic_to_cpu[lapic_safe_apicid()];\n")
+edit("osfmk/i386/mp.c",
+     "#include <i386/mp.h>\n",
+     "#include <i386/mp.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/mp.c",
+     "\ti386_start_cpu(psip->target_lapic, psip->target_cpu);\n",
+     MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tlinux64_call2(LINUX64_CALL_CPU_START, (unsigned long)psip->target_lapic,\n"
+     "\t\t    (unsigned long)cpu_datap(psip->target_cpu));\n"
+     "\t} else {\n"
+     "\t\ti386_start_cpu(psip->target_lapic, psip->target_cpu);\n"
+     "\t}\n")
+edit("osfmk/i386/mp.c",
+     "long\nNMI_pte_corruption_callback(",
+     MARK +
+     "/* hosted: this CPU's pending IPI (linux64_ipi_pending), taken with interrupts (virtually) off */\n"
+     "static x86_saved_state_t linux64_ipi_regs[MAX_CPUS];\n"
+     "void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
+     "void\n"
+     "linux64_x86_ipi_take(x86_saved_state_t *regs)\n"
+     "{\n"
+     "\tunsigned int s = linux64_cpu_slot();\n"
+     "\n"
+     "\tif (!linux64_ipi_pending[s]) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tlinux64_ipi_pending[s] = 0;\n"
+     "\t/* non-NULL: the whole signal set (ASTs too); the state is only read by the debugger's MP_KDP */\n"
+     "\tcpu_signal_handler(regs ? regs : &linux64_ipi_regs[cpu_number()]);\n"
+     "}\n\n"
+     "long\nNMI_pte_corruption_callback(")
+edit("osfmk/i386/lapic_native.c",
+     "\tif (vector < lapic_interrupt_base) {\n\t\tvector += lapic_interrupt_base;\n\t}\n\n\tstate = ml_set_interrupts_enabled(FALSE);\n",
+     MARK +
+     "\tif (linux64_hook) {\t/* the target's flag, then the host kicks its Linux CPU */\n"
+     "\t\t(void)vector;\n"
+     "\t\t(void)state;\n"
+     "\t\tos_atomic_store(&linux64_ipi_pending[LINUX64_CPU_SLOT(cpu_to_lapic[cpu])], 1, release);\n"
+     "\t\tlinux64_call2(LINUX64_CALL_IPI, (unsigned long)cpu_to_lapic[cpu], 0);\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tif (vector < lapic_interrupt_base) {\n\t\tvector += lapic_interrupt_base;\n\t}\n\n\tstate = ml_set_interrupts_enabled(FALSE);\n")
+
+# ------------------------------------------------------------------- IORegistryEntry.cpp: a NULL key reads nothing
+# AppleImage4's x86 property query passes a NULL key (on a Mac the entry is AppleEFINVRAM, which handles it). IODTNVRAM got
+# the same guard above; with two CPUs the read reached plain IORegistryEntry::getProperty(const char *) -> strnlen(NULL).
+edit("iokit/Kernel/IORegistryEntry.cpp",
+     "OSObject *\nIORegistryEntry::getProperty( const char * aKey) const\n{\n\tconst OSSymbol * tmpKey = OSSymbol::withCString( aKey );\n",
+     "OSObject *\nIORegistryEntry::getProperty( const char * aKey) const\n{\n"
+     + MARK +
+     "\tif (aKey == NULL) {\n\t\treturn NULL;\n\t}\n"
+     "\tconst OSSymbol * tmpKey = OSSymbol::withCString( aKey );\n")
+
+# ------------------------------------------------------------------- cpu_topology.c: a hosted XNU has some of the CPUs
+# x86_validate_topology() wants every logical CPU CPUID reports per package registered (the MADT's); hosted, XNU gets
+# Linux CPUs 0..cpus-1 and Linux keeps the rest.
+edit("osfmk/i386/cpu_topology.c",
+     "#include <i386/cpu_topology.h>\n",
+     "#include <i386/cpu_topology.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/cpu_topology.c",
+     "\tx86_validate_topology();\n",
+     "\t" + "/* LINUX64-X86 */ " + "if (!linux64_hook) {\n\t\tx86_validate_topology();\n\t}\n")
+
+# The secondary CPUs are registered and started before lockdown (processor_count and the like are SECURITY_READ_ONLY_LATE:
+# IOLinux64Platform::start runs after it and faulted writing them), where AppleACPICPU does it on a Mac (during PE_init_iokit).
+edit("osfmk/i386/machine_routines.c",
+     "boolean_t\nml_get_interrupts_enabled(void)\n",
+     MARK +
+     "#include <pexpert/device_tree.h>\n"
+     "/* hosted: register every CPU (xnu.ko's /chosen linux64-cpus; XNU CPU n = Linux CPU n, its \"LAPIC id\"), set the count,\n"
+     " * then start each, the boot CPU first: AppleACPICPU's order */\n"
+     "static uint32_t linux64_ncpu = 1;\n"
+     "void linux64_x86_register_cpus(void);\n"
+     "void linux64_x86_start_cpus(void);\n"
+     "/* before vm_commpage_init(): registering raises machine_info's logical/physical CPU counts, which the commpage records */\n"
+     "void\n"
+     "linux64_x86_register_cpus(void)\n"
+     "{\n"
+     "\tDTEntry chosen;\n"
+     "\tvoid const *prop;\n"
+     "\tunsigned int size;\n"
+     "\tprocessor_t processor;\n"
+     "\n"
+     "\tif (SecureDTLookupEntry(NULL, \"/chosen\", &chosen) == kSuccess &&\n"
+     "\t    SecureDTGetProperty(chosen, \"linux64-cpus\", &prop, &size) == kSuccess && size == sizeof(uint32_t) &&\n"
+     "\t    *(uint32_t const *)prop >= 1) {\n"
+     "\t\tlinux64_ncpu = *(uint32_t const *)prop;\n"
+     "\t}\n"
+     "\tif (linux64_ncpu <= 1) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tfor (uint32_t c = 0; c < linux64_ncpu; c++) {\n"
+     "\t\tml_processor_register((cpu_id_t)(uintptr_t)(c + 1), c, &processor, c == 0, FALSE);\n"
+     "\t}\n"
+     "\tml_set_max_cpus(linux64_ncpu);\n"
+     "}\n"
+     "\n"
+     "/* after the commpage is mapped (a started CPU updates it on its first context switch), before lockdown (starting writes\n"
+     " * SECURITY_READ_ONLY_LATE data such as processor_count) */\n"
+     "void\n"
+     "linux64_x86_start_cpus(void)\n"
+     "{\n"
+     "\tprocessor_t processor;\n"
+     "\n"
+     "\tif (linux64_ncpu <= 1) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tfor (uint32_t c = 0; c < linux64_ncpu; c++) {\n"
+     "\t\tml_processor_register((cpu_id_t)(uintptr_t)(c + 1), c, &processor, c == 0, TRUE);\n"
+     "\t}\n"
+     "\tprintf(\"linux64: %u CPUs\\n\", linux64_ncpu);\n"
+     "}\n"
+     "\n"
+     "void linux64_x86_ipi_poll(void);\n"
+     "void\n"
+     "linux64_x86_ipi_poll(void)\n"
+     "{\n"
+     "\tif (!linux64_hook) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tunsigned int s = linux64_cpu_slot();\n"
+     "\tif (linux64_vint[s] && linux64_ipi_pending[s]) {\n"
+     "\t\textern void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
+     "\t\tlinux64_vint[s] = 0;\n"
+     "\t\tlinux64_x86_ipi_take(NULL);\n"
+     "\t\tlinux64_vint[s] = 1;\n"
+     "\t}\n"
+     "}\n\n"
+     "boolean_t\nml_get_interrupts_enabled(void)\n")
+# ...and before vm_commpage_init(), as on a Mac (AppleACPICPU registers them in PE_init_iokit): commpage_populate() records
+# machine_info.logical_cpu_max/physical_cpu_max, which ml_processor_register raises. Registered after it, the commpage said
+# 1 logical CPU while kNumCPUs said 2: libmalloc sized its per-CPU blocks for one CPU and every process on CPU 1 faulted.
+edit("osfmk/kern/startup.c",
+     "\t/*\n\t *\tInitialize the shared region module.\n\t */\n\tvm_commpage_init();\n",
+     MARK +
+     "#if defined(__x86_64__)\n"
+     "\tif (linux64_hook) {\n"
+     "\t\textern void linux64_x86_register_cpus(void);\n"
+     "\t\tlinux64_x86_register_cpus();\n"
+     "\t}\n"
+     "#endif\n"
+     "\t/*\n\t *\tInitialize the shared region module.\n\t */\n\tvm_commpage_init();\n")
+edit("osfmk/kern/startup.c",
+     "\tkernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);\n\n\t/*\n\t * Get rid of segments used to bootstrap kext loading.",
+     MARK +
+     "#if defined(__x86_64__)\n"
+     "\tif (linux64_hook) {\n"
+     "\t\textern void linux64_x86_start_cpus(void);\n"
+     "\t\tlinux64_x86_start_cpus();\n"
+     "\t}\n"
+     "#endif\n"
+     "\tkernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);\n\n\t/*\n\t * Get rid of segments used to bootstrap kext loading.")
+
+# cpu_machine_init() hands cpu_id to the platform's IOCPU (PE_cpu_machine_init); a hosted machine has no IOCPU (the ids
+# linux64_x86_start_cpus() registers are plain numbers), so skip that callback.
+edit("osfmk/i386/cpu.c",
+     "#include <i386/machine_routines.h>\n",
+     "#include <i386/machine_routines.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/cpu.c",
+     "\tPE_cpu_machine_init(cdp->cpu_id, !cdp->cpu_boot_complete);\n\tcdp->cpu_boot_complete = TRUE;\n",
+     "\t" + "/* LINUX64-X86 */ " + "if (!linux64_hook) {\n\t\tPE_cpu_machine_init(cdp->cpu_id, !cdp->cpu_boot_complete);\n\t}\n\tcdp->cpu_boot_complete = TRUE;\n")
+
+edit("osfmk/i386/acpi.c",
+     "#include <console/serial_protos.h>\n",
+     "#include <console/serial_protos.h>\n" + MARK + "#include <pexpert/device_tree.h>\t/* /chosen linux64-cpus */\n")
+
+# A secondary CPU's first entry runs on Linux's selectors (CS 0x10, Linux's kernel code). Once cpu_desc_load() has XNU's GDT
+# in, CS 0x10 is XNU's data segment: the first trap's iretq (an #NM from lazy FPU, before this CPU's first upcall resets the
+# selectors) loaded it and faulted, cascading in ks_64bit_return. Load XNU's: CS = KERNEL64_CS (far return), null data/stack.
+edit("osfmk/i386/i386_init.c",
+     "\t\tcpu_desc_load(cpu_datap(cpu));\n#if DEBUG\n\t\tDBG(\"CPU: %d, GSBASE initial value: 0x%llx\\n\", cpu, (unsigned long long)gsbase);\n#endif\n",
+     "\t\tcpu_desc_load(cpu_datap(cpu));\n"
+     + MARK +
+     "\t\tif (linux64_hook) {\n"
+     "\t\t\t__asm__ volatile (\n"
+     "\t\t\t\t\"pushq %[cs]\\n\\t\"\n"
+     "\t\t\t\t\"leaq 1f(%%rip), %%rax\\n\\t\"\n"
+     "\t\t\t\t\"pushq %%rax\\n\\t\"\n"
+     "\t\t\t\t\"lretq\\n\"\n"
+     "\t\t\t\t\"1:\\n\\t\"\n"
+     "\t\t\t\t\"xorl %%eax, %%eax\\n\\t\"\n"
+     "\t\t\t\t\"movl %%eax, %%ss\\n\\t\"\n"
+     "\t\t\t\t\"movl %%eax, %%ds\\n\\t\"\n"
+     "\t\t\t\t\"movl %%eax, %%es\\n\\t\"\n"
+     "\t\t\t\t: : [cs] \"i\" (KERNEL64_CS) : \"rax\", \"memory\");\n"
+     "\t\t}\n"
+     "#if DEBUG\n\t\tDBG(\"CPU: %d, GSBASE initial value: 0x%llx\\n\", cpu, (unsigned long long)gsbase);\n#endif\n")
+
+# user_trap() turns interrupts on with a raw `sti` (pal_sti) before handling the fault. Hosted, the hardware IF must stay
+# clear in kernel mode: with it on, the kernel ran every user fault with real interrupts enabled, and a host interrupt there
+# took this CPU's pending IPI in the middle of thread_dispatch with the thread's lock held (2 CPUs: "hwlock: thread ... is
+# trying to lock ... recursively" from ast_check). The virtual flag instead.
+edit("osfmk/i386/trap.c",
+     "\tif (type == T_PAGE_FAULT) {\n\t\tthread_reset_pcs_will_fault(thread);\n\t}\n\n\tpal_sti();\n",
+     "\tif (type == T_PAGE_FAULT) {\n\t\tthread_reset_pcs_will_fault(thread);\n\t}\n\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\t(void)ml_set_interrupts_enabled(TRUE);\n"
+     "\t} else {\n"
+     "\t\tpal_sti();\n"
+     "\t}\n")
+
+# A wait loop that runs with interrupts (virtually) on counts on an interrupt to service other CPUs' requests meanwhile.
+# Hosted, the hardware IF stays clear in the kernel, so the host's kick is held until interrupts are toggled or the CPU calls
+# the host: two CPUs each waiting on the other deadlocked (CPU 0 in mp_cpus_call_wait for a DTrace cross-call to CPU 1,
+# CPU 1 in pmap_flush_tlbs for CPU 0's TLB ack; "IPI timeout ... @pmap.c:3118"). linux64_x86_ipi_poll() takes this CPU's
+# pending IPI as the interrupt would (virtual interrupts off around the handler); the wait loops call it.
+edit("osfmk/i386/mp.c",
+     "\t\t\tcpu_signal_handler(NULL);\n\t\t}\n\t\tif (mp_spin_timeout(tsc_spin_start)) {\n\t\t\tcpumask_t       cpus_unresponsive;\n",
+     "\t\t\tcpu_signal_handler(NULL);\n\t\t}\n"
+     + MARK +
+     "\t\telse {\n"
+     "\t\t\textern void linux64_x86_ipi_poll(void);\n"
+     "\t\t\tlinux64_x86_ipi_poll();\n"
+     "\t\t}\n"
+     "\t\tif (mp_spin_timeout(tsc_spin_start)) {\n\t\t\tcpumask_t       cpus_unresponsive;\n")
+edit("osfmk/x86_64/pmap.c",
+     "pmap_tlbi_response(uint32_t lcpu, uint32_t rcpu, bool ngflush)\n{\n\tbool responded = false;\n",
+     "pmap_tlbi_response(uint32_t lcpu, uint32_t rcpu, bool ngflush)\n{\n\tbool responded = false;\n"
+     + MARK +
+     "\t{\n"
+     "\t\textern void linux64_x86_ipi_poll(void);\n"
+     "\t\tlinux64_x86_ipi_poll();\t/* called on every turn of the TLB-flush wait loops */\n"
+     "\t}\n")
+edit("osfmk/kern/locks.c",
+     "#if __x86_64__\n\tif (!to.hwst_interruptible) {\n\t\thandle_pending_TLB_flushes();\n\t}\n#endif /* __x86_64__ */\n",
+     "#if __x86_64__\n\tif (!to.hwst_interruptible) {\n\t\thandle_pending_TLB_flushes();\n\t}\n"
+     + MARK +
+     "\telse {\n"
+     "\t\textern void linux64_x86_ipi_poll(void);\n"
+     "\t\tlinux64_x86_ipi_poll();\n"
+     "\t}\n"
+     "#endif /* __x86_64__ */\n")
+
+# Paravirtual ticket locks: XNU turns them on when CPUID shows KVM with PV_UNHALT (the test VM, Linux's KVM guest features).
+# A waiter then halts with `sti; hlt` (real interrupts on, in the middle of the scheduler: a timer interrupt in thread_select
+# re-took the pset lock, "lck_ticket ... invalid" panic) and is kicked with a KVM hypercall aimed at Linux's APIC ids. Hosted
+# XNU is not the guest kernel: plain spinning ticket locks.
+edit("osfmk/i386/locks_i386.c",
+     "#include <i386/mp.h>\n",
+     "#include <i386/mp.h>\n" + MARK + "#include <linux64/linux64.h>\n")
+edit("osfmk/i386/locks_i386.c",
+     "\thas_lock_pv = cpuid_vmm_present() &&\n",
+     MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\thas_lock_pv = cpuid_vmm_present() &&\n")
 
 print("x86 LINUX64 machine layer applied")

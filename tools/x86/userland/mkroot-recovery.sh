@@ -65,6 +65,10 @@ chmod 0755 "$D/private/etc/l64-console.sh"
 # the desktop: the GUI job (System kernel collection, WindowServer restart, the recovery apps) and l64hid (keyboard, pointer)
 install -m 0644 "$HERE/recovery/com.xnulinux.gui.plist" "$HERE/recovery/com.xnulinux.hid.plist" "$S/System/Library/LaunchDaemons/"
 install -m 0755 "$HERE/recovery/l64-gui.sh" "$D/private/etc/l64-gui.sh"
+# recoveryosd restarts the machine soon after it starts here (its pmset call fails, then it runs /sbin/reboot), and it can win
+# the race against the GUI job's bootout: mark its job Disabled so launchd never loads it
+python3 -I -c 'import plistlib, sys; p = sys.argv[1]; d = plistlib.load(open(p, "rb")); d["Disabled"] = True; plistlib.dump(d, open(p, "wb"))' \
+	"$S/System/Library/LaunchDaemons/com.apple.recoveryosd.plist"
 mkdir -p "$D/private/var/root"
 echo "root: $(find "$S" -type f | wc -l) files, $(du -sh "$S" | cut -f1), $n toybox applets linked"
 

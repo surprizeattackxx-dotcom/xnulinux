@@ -39,18 +39,18 @@ extern unsigned long linux64_slide;
 /* This CPU's slot in the per-CPU arrays: valid before XNU knows its cpu number. */
 #ifdef __x86_64__
 /*
- * CPUID leaf 1 returns the initial APIC ID in EBX[31:24]. Unlike cpu_number() this works before XNU's GS-based
- * cpu_data is installed. The host uses the same slot for its per-CPU arrays (Linux cpu id on x86_64); for the first
- * single-CPU boot both are zero, and the host must map APIC ids to Linux cpus once SMP is enabled.
+ * RDPID: IA32_TSC_AUX, which Linux sets to (node << 12) | cpu on every CPU and XNU never writes, so this is the Linux cpu
+ * id, the same slot the host uses (smp_processor_id()). Valid before XNU's GS-based cpu_data exists. Unlike CPUID (the
+ * initial APIC id), it does not exit a virtual machine, and LINUX64_VINT runs it at every interrupt enable/disable.
+ * xnu.ko refuses to run on a CPU without RDPID.
  */
 static inline unsigned
 linux64_cpu_slot(void)
 {
-	unsigned int eax, ebx, ecx, edx;
+	unsigned long aux;
 
-	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1U), "c"(0U) : "memory");
-	(void)eax; (void)ecx; (void)edx;
-	return LINUX64_CPU_SLOT(ebx >> 24);
+	__asm__ volatile (".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(aux));	/* rdpid %rax */
+	return LINUX64_CPU_SLOT(aux & 0xfff);
 }
 #else
 /* ARM64: affinity 0 and 1 of MPIDR_EL1, four bits each. */

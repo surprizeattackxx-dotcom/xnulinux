@@ -142,12 +142,14 @@ long xnu_world_call(unsigned long fn, unsigned long arg)
 long xnu_world_upcall(unsigned long stage, unsigned long a1, unsigned long a2)
 {
 	/*
-	 * XNU enters with its own %gs (cpu_data) live, so smp_processor_id()/this_slot() cannot be
-	 * used here. Only XNU CPU 0 runs today (linux64_cpu_entry parks secondaries), and that is
-	 * the boot CPU whose state lives in xnu_W. The assembly upcall turns Linux's %gs back on
+	 * XNU enters with its own %gs (cpu_data) live, so smp_processor_id()/this_slot() cannot be used here: RDPID gives
+	 * Linux's cpu id (IA32_TSC_AUX), the slot of this CPU's save area. The assembly upcall turns Linux's %gs back on
 	 * before it calls the C hook handler.
 	 */
-	return xnu_world_upcall_asm(&xnu_W, stage, a1, a2);
+	unsigned long aux;
+
+	__asm__ volatile (".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(aux));	/* rdpid %rax */
+	return xnu_world_upcall_asm(xnu_worlds[LINUX64_CPU_SLOT(aux & 0xfff)], stage, a1, a2);
 }
 #endif
 
@@ -279,6 +281,7 @@ static struct fki_region x86_hostmap;		/* XNU copies Linux's kernel-half PML4 sl
  * map of its DRAM block (2 MiB pages, low half) plus Linux's kernel half (the module, the stack and the XNU window all
  * stay reachable). XNU replaces it with its own tables, and the world switch saves/restores whichever CR3 it is using.
  */
+static unsigned long xnu_fpu_bytes;	/* the XSAVE area size (CPUID 0xD.0 ECX, at least 4096) */
 static void *xnu_fpu_raw;	/* kzalloc block holding xnu_W.xnu_fpu_area */
 static int fpu_keep = 1;	/* keep XNU's live vector state across upcalls (0: the old behaviour, for A/B tests) */
 module_param(fpu_keep, int, 0444);
@@ -338,6 +341,7 @@ static int build_x86_bootstrap_cr3(u64_t phys, u64_t size)
 			xnu_fpu_raw = kzalloc((ecx > 4096 ? ecx : 4096) + 64, GFP_KERNEL);
 			if (!xnu_fpu_raw) return -ENOMEM;
 			xnu_W.xnu_fpu_area = ((u64_t)(unsigned long)xnu_fpu_raw + 63) & ~63ULL;
+			xnu_fpu_bytes = ecx > 4096 ? ecx : 4096;
 			logkv("xnu: XSAVE area for XNU vector state, bytes", (u64_t)(ecx > 4096 ? ecx : 4096));
 		}
 	}
@@ -649,6 +653,9 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 
 /* A secondary CPU's host thread: its own world, entered at linux64_cpu_entry(cpu_data); returns when the run ends */
 static unsigned long cpu_start_arg[XNU_MAX_CPUS];
+#ifdef CONFIG_X86_64
+static void *cpu_world_mem[XNU_MAX_CPUS][2];	/* kzalloc blocks of the secondary save areas: host stack, XSAVE area */
+#endif
 static int park_secondaries;	/* diagnostics: 1 keeps secondary CPUs out of XNU */
 module_param(park_secondaries, int, 0444);
 static int cpu_fn(void *arg)
@@ -1035,26 +1042,33 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	return r;
 }
 
+/* several XNU CPUs can be in the host at once: the console and input files' offsets and the console line buffer are shared */
+static DEFINE_MUTEX(io_lock);
+
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: new bytes of console_in */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
+		mutex_lock(&io_lock);
 		if (ci_file) {
 			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
 			if (n > 0) { ci_off += n; q->result = n; }
 		}
+		mutex_unlock(&io_lock);
 		return 0;
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
+		mutex_lock(&io_lock);
 		if (in_file && q->len >= 8) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
 			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
 		}
+		mutex_unlock(&io_lock);
 		return 0;
 	}
 	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
@@ -1107,6 +1121,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_CONSOLE_WRITE) {		/* XNU console bytes (/dev/console): line-buffered into the host log */
 		static char line[1000]; static unsigned n;
 		const char *b = (const char *)a1; unsigned long i;
+		mutex_lock(&io_lock);
 		for (i = 0; b && i < a2; i++) {
 			char c = b[i];
 			if (c == '\r') continue;
@@ -1132,6 +1147,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			m[j] = 0; n = 0;
 			logs(m);
 		}
+		mutex_unlock(&io_lock);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {		/* XNU kprintf */
@@ -1212,17 +1228,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_PANIC) {
-		char m[500]; const char *f = (const char *)a1; unsigned i = 0;
+		static char m[2000]; const char *f = (const char *)a1; unsigned i = 0;
 		while (f && f[i] && i < sizeof(m) - 1) { m[i] = f[i]; i++; }
 		m[i] = 0;
 		logs_alert("xnu: XNU panic:");
 		logs_alert(m);
+		logkv("xnu: panic on Linux CPU", (u64_t)this_slot());
 		logkv("xnu: panic caller", a2);
 #ifdef CONFIG_X86_64
 		{	/* x86: the frame-pointer chain is often broken by frameless leaf routines; list every word on this stack that points
 			 * into the kernel image (the host script symbolizes them with the slide printed here) */
 			unsigned long *sp = __builtin_frame_address(0);
-			unsigned long end = ((unsigned long)sp & ~0xfffUL) + 0x1000, n = 0;
+			unsigned long end = (((unsigned long)sp >> 14) + 1) << 14, n = 0;	/* to the top of the 16 KiB kernel stack */
 			unsigned long *first;
 			{	/* the trapped context's RSP is in the message ("RSP: 0x...."): scan that thread stack instead */
 				unsigned long fr = 0; unsigned k;
@@ -1269,11 +1286,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_CPU_START) {	/* start XNU's CPU of MPIDR a1 at linux64_cpu_entry(a2), asynchronously */
 		int c = linux_cpu_of_slot[LINUX64_CPU_SLOT(a1)];
+		logkv("xnu: XNU asks to start its CPU on Linux CPU", (u64_t)c);
 		/* its thread was made before XNU ran (an upcall runs with preemption off: no thread creation here) */
 		if (c <= 0 || c >= cpus || !cpu_thread[c] || !a2 || cpu_start_arg[c]) {
 			logkv("xnu: XNU asked to start a CPU it was not given, MPIDR", a1);
 			return 0;
 		}
+#ifdef CONFIG_X86_64
+		/* its first entry runs on the starting CPU's XNU page tables (the kernel half is shared; vstart's AP path then
+		 * loads IdlePML4) with XNU's CR4 */
+		worlds[c].xnu_cr3 = xnu_worlds[this_slot()]->xnu_cr3;
+		worlds[c].xnu_cr4 = xnu_worlds[this_slot()]->xnu_cr4;
+#endif
 		cpu_running[c] = 1;
 		WRITE_ONCE(cpu_start_arg[c], a2);
 		fki_thread_wake(cpu_thread[c]);
@@ -1528,6 +1552,10 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 	struct { u32 Type, Pad; u64 PhysicalStart, VirtualStart, NumberOfPages, Attribute; } *map;
 	int berr;
 
+	if (!boot_cpu_has(X86_FEATURE_RDPID)) {	/* XNU and the upcall find their CPU's slot with RDPID (linux64.h) */
+		logs("xnu: this CPU has no RDPID, which the hosted XNU needs");
+		return 0;
+	}
 	/* XNU's CPU 0 is Linux CPU 0: bind here before vstart reads %gs (cpu_data) and installs its IDT. */
 	berr = fki_bind_cpu(0);
 	if (berr) { logkv("xnu: cannot bind to cpu0, err", (u64_t)berr); return 0; }
@@ -1587,12 +1615,17 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		fki_random(x86_seed, sizeof(x86_seed));
 		u64_t off_rd = (off_dt + 0x10000 + 0xfff) & ~0xfffULL;	/* the root RAM disk follows the device tree (page aligned) */
 
-		adt_node(&a, 6 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
+		adt_node(&a, 7 + (preboot_uuid ? 1 : 0), rd_size ? 1 : 0);		/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
 		/* kern.bootuuid (IOGetBootUUID) reads /chosen boot-uuid, as a bootloader passes it; libignition gives up without it */
 		adt_prop_str(&a, "boot-uuid", boot_uuid ? boot_uuid : "368C57E1-2C56-4EE3-8238-AA5CA2E8187D");
 		if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
+		{	/* IOLinux64Platform registers and starts this many CPUs (XNU CPU n = Linux CPU n) */
+			u32 n = (u32)cpus;
+
+			adt_prop(&a, "linux64-cpus", &n, sizeof(n));
+		}
 		{	/* IODTNVRAM (on /options below) sizes its store from these; no nvram-proxy-data: it starts empty, in memory */
 			u32 bank_size = 0x10000, bank_count = 1, bank_current = 0;
 
@@ -2047,6 +2080,25 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 #endif
 	if (cpus > 1 && !a_cpu_entry) { logs("xnu: kernel without linux64_cpu_entry: one CPU"); cpus = 1; }
+#ifdef CONFIG_X86_64
+	for (int c = 1; c < cpus; c++) {	/* each secondary CPU's own save area: host stack, XSAVE area, XNU's CR4 (CR3: at its start) */
+		void *hs = kzalloc(16384, GFP_KERNEL);
+		void *fa = xnu_fpu_bytes ? kzalloc(xnu_fpu_bytes + 64, GFP_KERNEL) : NULL;
+
+		if (!hs || (xnu_fpu_bytes && !fa)) {
+			kfree(hs);
+			kfree(fa);
+			logkv("xnu: no memory for the save area of CPU, running with CPUs below it:", (u64_t)c);
+			cpus = c;
+			break;
+		}
+		cpu_world_mem[c][0] = hs;
+		cpu_world_mem[c][1] = fa;
+		worlds[c].host_stack_top = ((u64_t)(unsigned long)hs + 16384) & ~15ULL;
+		worlds[c].xnu_fpu_area = fa ? (((u64_t)(unsigned long)fa + 63) & ~63ULL) : 0;
+		worlds[c].xnu_cr4 = xnu_W.xnu_cr4;
+	}
+#endif
 	for (int c = 1; c < cpus; c++) {	/* each secondary CPU's host thread, waiting for XNU to start that CPU */
 		cpu_start_arg[c] = 0;
 		cpu_thread[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
@@ -2067,6 +2119,12 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		if (cpu_running[c]) logkv("xnu: CPU did not leave XNU in 5 s:", (u64_t)c);
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
+#ifdef CONFIG_X86_64
+		kfree(cpu_world_mem[c][0]);
+		kfree(cpu_world_mem[c][1]);
+		cpu_world_mem[c][0] = cpu_world_mem[c][1] = NULL;
+		worlds[c].xnu_fpu_area = 0;
+#endif
 	}
 #ifndef CONFIG_X86_64
 	fki_fault_unregister();

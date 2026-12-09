@@ -1,6 +1,7 @@
 #!/bin/sh
 # xnulinux: bring up the recovery desktop on the hosted XNU (launchd job com.xnulinux.gui, once per boot).
-#  1. recoveryosd restarts the machine ~30 s after it starts here (its pmset call fails, then it runs /sbin/reboot): stop it.
+#  1. recoveryosd restarts the machine soon after it starts here (its pmset call fails, then it runs /sbin/reboot); the
+#     image marks it Disabled, this stops it in case it was loaded anyway.
 #  2. Load the System kernel collection (IONDRVSupport: the boot framebuffer driver); kernelmanagerd does not do it on its
 #     own here yet.
 #  3. WindowServer started before there was a display: restart it (launchd starts it again) once the framebuffer is up.
