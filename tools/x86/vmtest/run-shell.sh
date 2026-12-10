@@ -46,6 +46,9 @@ fi
 # TRUSTCACHE=FILE: a raw trust cache module XNU loads as its static trust cache (a full system: tools/x86/tcmerge.py of the OS
 # and cryptex trust caches, or AMFI kills hardened processes on shared-cache pages it cannot vouch for)
 if [ -n "$TRUSTCACHE" ]; then export TCFILE=$(realpath "$TRUSTCACHE"); XEXTRA="${XEXTRA:+$XEXTRA }trustcache=trustcache.bin"; else export TCFILE=; fi
+# OSK=FILE: the 64-byte SMC OSK key (user-supplied, as QEMU applesmc osk=) for DSMOS; xnu.ko osk= -> the kernel's OSK-only AppleSMC.
+# Copied into the guest initramfs only (vmtest/initrd.gz, never committed); its contents are never printed.
+if [ -n "$OSK" ]; then export OSKFILE=$(realpath "$OSK"); XEXTRA="${XEXTRA:+$XEXTRA }osk=osk.bin"; else export OSKFILE=; fi
 # CPUS=N: XNU on N CPUs (Linux CPUs 0..N-1); the guest gets one more for Linux's own work (the screen copy, input, console)
 [ "${CPUS:-1}" -gt 1 ] && export QSMP=$((CPUS + 1))
 KFILE=${KC_FILE:-../tahoe/kc_real.kc} KC=0 RAMDISK=$ROOTRD \

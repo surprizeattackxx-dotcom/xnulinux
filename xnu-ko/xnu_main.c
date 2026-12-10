@@ -195,6 +195,14 @@ module_param(trustcache, charp, 0444);
 static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 #define TC_SEG_SIZE (tc_size ? tc_size + 8 : 0)	/* trust_cache_offsets_t { num_caches = 1, offsets[1] } + the module */
 /*
+ * osk=FILE: the 64-byte SMC OSK key (OSK0 then OSK1, as QEMU's applesmc osk=) for DSMOS, which decrypts Apple-protected
+ * binaries (loginwindow). User-supplied, never built in and never logged: it goes to /chosen linux64-osk, which the kernel's
+ * OSK-only AppleSMC stand-in copies and deletes (apply-linux64-x86.py, linux64_smc_setup). A trailing newline is ignored.
+ */
+static char *osk;
+module_param(osk, charp, 0444);
+static unsigned char osk_key[64]; static int osk_ok;
+/*
  * The display's framebuffer (boot_args Video, 32 bpp): reserved in the boot data like the RAM disk, so XNU never hands its pages
  * out; XnuDisplay (kexts/XnuDisplay) copies each frame WindowServer swaps into it. fb_width=0 boots without one. A host thread
  * writes it to fb_dump (raw BGRA, fb_width x fb_height) every fb_dump_ms milliseconds when both are set.
@@ -1640,11 +1648,17 @@ static struct boot_args_x86 *build_boot_x86(unsigned char *base_va, u64_t phys, 
 		/* the static trust cache segment (trust_cache_offsets_t { 1, 8 } + the module) follows the RAM disk */
 		u64_t off_tc = (off_rd + rd_size + 0xfff) & ~0xfffULL;
 
-		adt_node(&a, 7 + (preboot_uuid ? 1 : 0), (rd_size || tc_size) ? 1 : 0);	/* /chosen */
+		adt_node(&a, 7 + (preboot_uuid ? 1 : 0) + (osk_ok ? 1 : 0), (rd_size || tc_size) ? 1 : 0);	/* /chosen */
 		adt_prop_str(&a, "name", "chosen");
 		/* kern.bootuuid (IOGetBootUUID) reads /chosen boot-uuid, as a bootloader passes it; libignition gives up without it */
 		adt_prop_str(&a, "boot-uuid", boot_uuid ? boot_uuid : "368C57E1-2C56-4EE3-8238-AA5CA2E8187D");
 		if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+		if (osk_ok) {
+			unsigned long i;
+
+			adt_prop(&a, "linux64-osk", osk_key, sizeof(osk_key));
+			for (i = 0; i < sizeof(osk_key); i++) ((volatile unsigned char *)osk_key)[i] = 0;
+		}
 		adt_prop(&a, "random-seed", x86_seed, sizeof(x86_seed));	/* PE_get_random_seed panics without it */
 		{	/* IOLinux64Platform registers and starts this many CPUs (XNU CPU n = Linux CPU n) */
 			u32 n = (u32)cpus;
@@ -2328,6 +2342,22 @@ static int __init xnu_init(void)
 	if (trustcache) {
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);
 		if (err) { logkv("xnu: cannot read the trust cache, err", (u64_t)err); return err; }
+	}
+	if (osk) {
+		const void *k; unsigned long ksz; void *kblob;
+
+		err = fki_blob_get(osk, &k, &ksz, &kblob);
+		if (err) { logkv("xnu: cannot read the osk file, err", (u64_t)err); return err; }
+		if (ksz == sizeof(osk_key) + 1 && ((const char *)k)[sizeof(osk_key)] == '\n') ksz--;
+		if (ksz != sizeof(osk_key)) {
+			logkv("xnu: osk file must hold 64 bytes, size", (u64_t)ksz);
+			fki_blob_put(kblob);
+			return -22;
+		}
+		x_memcpy(osk_key, k, sizeof(osk_key));
+		osk_ok = 1;
+		fki_blob_put(kblob);
+		logs("xnu: SMC OSK key loaded (64 bytes)");
 	}
 	if (console_in) {
 		fki_u64 sz = 0;

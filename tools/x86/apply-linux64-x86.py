@@ -975,6 +975,83 @@ edit("iokit/KernelConfigTables.cpp",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOLinux64Platform;\"\n    \"     'IOProviderClass' = IOPlatformExpertDevice;\"\n    \"     'IOProbeScore'    = 1000:32;\"\n    \"   },\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"")
 
+# ------------------------------------------------------------------- IOPlatformExpert.cpp: an AppleSMC that only answers the OSK keys
+# DSMOS (com.apple.Dont_Steal_Mac_OS_X) installs the page transform that decrypts Apple-protected binaries (loginwindow's
+# __TEXT, PROTECTED_VERSION_1) only after an AppleSMC registers and answers smcReadKey('OSK0'/'OSK1', 32 bytes) with a key whose
+# hash matches the one built into DSMOS. The hosted machine has no SMC. When xnu.ko's /chosen carries linux64-osk (64 bytes
+# from a file the user supplies with osk=; never built in), the platform publishes an "APP0001" nub, AppleSMC matches it (its
+# personality retargeted from IOACPIPlatformDevice to IOPlatformDevice by tools/x86/kcpatch.py), and kcpatch jumps
+# AppleSMC::start and AppleSMCFamily::smcReadKey into linux64_smc_start / linux64_smc_read_key here. Every other key reads
+# as kSMCKeyNotFound; no halt/restart/panic actions and no user client, since no SMC hardware is behind it.
+SMC_HELPERS = (MARK +
+     "static uint8_t linux64_osk[64];\n"
+     "static bool linux64_osk_loaded;\n"
+     "\n"
+     "extern \"C\" bool linux64_smc_start(IOService * self, IOService * provider);\n"
+     "extern \"C\" uint8_t linux64_smc_read_key(IOService * self, uint32_t key, uint64_t size, void * buf);\n"
+     "\n"
+     "extern \"C\" bool\n"
+     "linux64_smc_start(IOService * self, IOService * provider)\n"
+     "{\n"
+     "\tif (!self->IOService::start(provider)) {\n"
+     "\t\treturn false;\n"
+     "\t}\n"
+     "\tself->removeProperty(\"IOPlatformHaltRestartAction\");\n"
+     "\tself->removeProperty(\"IOPlatformPanicAction\");\n"
+     "\tself->removeProperty(\"IOUserClientClass\");\n"
+     "\tself->registerService();\n"
+     "\tIOLog(\"linux64: AppleSMC stand-in registered (answers OSK0/OSK1 only)\\n\");\n"
+     "\treturn true;\n"
+     "}\n"
+     "\n"
+     "extern \"C\" uint8_t\n"
+     "linux64_smc_read_key(IOService * self __unused, uint32_t key, uint64_t size, void * buf)\n"
+     "{\n"
+     "\tif (linux64_osk_loaded && buf && size == 32 && (key == 0x4f534b30 || key == 0x4f534b31)) {\t/* 'OSK0', 'OSK1' */\n"
+     "\t\tmemcpy(buf, linux64_osk + (key == 0x4f534b31 ? 32 : 0), 32);\n"
+     "\t\treturn 0;\n"
+     "\t}\n"
+     "\treturn 0x84;\t/* kSMCKeyNotFound */\n"
+     "}\n"
+     "\n"
+     "static void\n"
+     "linux64_smc_setup(IOService * platform)\n"
+     "{\n"
+     "\tIORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane);\n"
+     "\n"
+     "\tif (chosen == nullptr) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tif (OSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-osk\"))) {\n"
+     "\t\tif (d->getLength() == sizeof(linux64_osk)) {\n"
+     "\t\t\tmemcpy(linux64_osk, d->getBytesNoCopy(), sizeof(linux64_osk));\n"
+     "\t\t\tlinux64_osk_loaded = true;\n"
+     "\t\t}\n"
+     "\t\tchosen->removeProperty(\"linux64-osk\");\t/* only the kernel keeps a copy */\n"
+     "\t}\n"
+     "\tchosen->release();\n"
+     "\tif (!linux64_osk_loaded) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tIOPlatformDevice * nub = new IOPlatformDevice;\n"
+     "\tif (nub && nub->init()) {\n"
+     "\t\tnub->setName(\"APP0001\");\n"
+     "\t\tnub->setProperty(\"name\", (void *)\"APP0001\", sizeof(\"APP0001\"));\n"
+     "\t\tif (nub->attach(platform)) {\n"
+     "\t\t\tnub->registerService();\n"
+     "\t\t\tIOLog(\"linux64: SMC nub APP0001 published (OSK from xnu.ko)\\n\");\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tOSSafeReleaseNULL(nub);\n"
+     "}\n"
+     "\n")
+edit("iokit/Kernel/IOPlatformExpert.cpp",
+     MARK + "class IOLinux64Platform : public IOPlatformExpert {\n",
+     SMC_HELPERS + MARK + "class IOLinux64Platform : public IOPlatformExpert {\n")
+edit("iokit/Kernel/IOPlatformExpert.cpp",
+     "\tpublishResource(\"IONVRAM\", this);\n",
+     "\tpublishResource(\"IONVRAM\", this);\n\tlinux64_smc_setup(this);\t/* LINUX64-X86: the OSK-only AppleSMC (see linux64_smc_start) */\n")
+
 # ------------------------------------------------------------------- lapic_native.c
 # A hosted XNU must never touch the real APIC: Linux owns it (timer vector, LVTs, x2APIC mode, IPIs). XNU's timers and IPIs reach the
 # host through LINUX64_CALL_IDLE / LINUX64_CALL_IPI instead. So: (1) every MSR access in this file is shadowed (reads 0, writes

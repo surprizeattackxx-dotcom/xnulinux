@@ -10,6 +10,8 @@
 #   SYNC_KC=1 (default) first puts the current tahoe/sysfullkc_g83.kc (retargeted to the current kernel by build-g83.sh)
 #             into the image, and rebuilds outer.img if anything changed.
 #   WAIT=N    seconds to let it boot before the summary (default 240).
+#   OSK=FILE  the 64-byte SMC OSK key for DSMOS (Apple-protected loginwindow); see run-shell.sh. Default ~/.config/xnulinux/osk.bin
+#             when that file exists.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$HERE/../tahoe
@@ -37,6 +39,7 @@ if [ ! -f "$T/outer.img" ] || [ "$T/full-apfs.img" -nt "$T/outer.img" ]; then
 fi
 
 cd "$HERE"
+[ -z "$OSK" ] && [ -f "$HOME/.config/xnulinux/osk.bin" ] && export OSK="$HOME/.config/xnulinux/osk.bin"
 kill "$(cat qemu.pid 2>/dev/null)" 2>/dev/null || true
 XEXTRA="boot_uuid=$UUID" BOOTARGS="rootdev=md0 rp0=file:///full.img -v l64rootrw=1" TRUSTCACHE=../tahoe/tc-full.bin \
 	QMEM=2815M CPUS=${CPUS:-2} GUI=${GUI:-} KC_FILE=../tahoe/kc_g83.kc RAM_MB=2304 HOSTDISK=../tahoe/outer.img ./run-shell.sh | tail -1
