@@ -16,8 +16,23 @@ until ioreg -c IONDRVFramebuffer 2>/dev/null | grep -q IONDRVFramebuffer; do
 	sleep 1
 done
 log "framebuffer driver up after ${i} s; restarting WindowServer"
+old=$(pgrep -x WindowServer)
 killall WindowServer 2>/dev/null
-log "desktop started"
+# loginwindow already attached to the display-less WindowServer and does not reconnect to the new one (screen stays black,
+# loginwindow idle). Restarting it once the new WindowServer is up is not enough either: the first new loginwindow also stays
+# black (seen at 4 s and at 45 s after WindowServer), the second one draws Setup Assistant / the login screen. So restart twice.
+i=0
+while [ $i -lt 30 ]; do
+	sleep 1
+	i=$((i + 1))
+	new=$(pgrep -x WindowServer)
+	[ -n "$new" ] && [ "$new" != "$old" ] && break
+done
+sleep 5
+killall loginwindow 2>/dev/null
+sleep 30
+killall loginwindow 2>/dev/null
+log "desktop started (WindowServer and loginwindow restarted)"
 i=0
 while [ $i -lt 40 ]; do
 	sleep 15
