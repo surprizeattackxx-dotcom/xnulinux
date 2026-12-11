@@ -1942,4 +1942,27 @@ edit("osfmk/i386/pmap_internal.h",
      "#define lock_hash_hash(hash)    bit_lock(hash, (void *)pv_hash_lock_table)\n",
      "#define lock_hash_hash(hash)    linux64_bit_lock(hash, (void *)pv_hash_lock_table)\n")
 
+# ------------------------------------------------- machine_routines.c: kernel_preempt_check is a hosted preemption point
+# A kernel loop that polls under a mutex (lock, check, unlock, retry) is preempted on a Mac: the other CPU's wakeup IPI sets
+# AST_URGENT, and the next enable_preemption -> kernel_preempt_check() traps (T_PREEMPT) because IF is set. Hosted, IF is
+# always clear in XNU's kernel, so kernel_preempt_check never preempted and the IPI was never taken: DiskImages'
+# IOHDIXHDDriveInKernel::getCommandFromWaitingQueue spun (barrier flag set, nothing outstanding) on XNU CPU 1 for a minute
+# after a GUI login, CPU 0 waited for its TLB-flush ack ("IPI timeout ... bitmap 0x2" @pmap.c:3123; found from the RCU-stall
+# NMI's caller chain). Hosted: take a pending IPI here (linux64_x86_ipi_poll checks the virtual IF, and every 1024 turns lets
+# Linux run): CPU 0's TLB flush gets its ack, and the thread that ends the spin can run there.
+edit("osfmk/i386/machine_routines.c",
+     "\tassert(get_preemption_level() == 0);\n\n\tif (__improbable(*ast_pending() & AST_URGENT)) {\n"
+     "\t\t/*\n\t\t * can handle interrupts and preemptions\n\t\t * at this point\n\t\t */\n"
+     "\t\t__asm__ volatile (\"pushf; pop\t%0\"  :  \"=r\" (flags));\n\n\t\tintr = ((flags & EFL_IF) != 0);\n",
+     "\tassert(get_preemption_level() == 0);\n\n"
+     + MARK +
+     "\tif (linux64_hook && real_ncpus > 1) {\n"
+     "\t\tlinux64_x86_ipi_poll();\t/* hosted: the wakeup/TLB IPIs a Mac would take here */\n"
+     "\t}\n"
+     "\tif (__improbable(*ast_pending() & AST_URGENT)) {\n"
+     "\t\t/*\n\t\t * can handle interrupts and preemptions\n\t\t * at this point\n\t\t */\n"
+     "\t\t__asm__ volatile (\"pushf; pop\t%0\"  :  \"=r\" (flags));\n\n\t\tintr = ((flags & EFL_IF) != 0);\n")
+# Not done: also trapping T_PREEMPT on the virtual IF. With it, the first login boot panicked in WKdm_compress_new on a
+# non-XNU address (CR2 0xffffffff8100010c), i.e. the hosted T_PREEMPT path (never exercised before) is not safe yet.
+
 print("x86 LINUX64 machine layer applied")
