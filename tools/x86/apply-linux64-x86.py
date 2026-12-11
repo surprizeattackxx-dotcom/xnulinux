@@ -969,7 +969,7 @@ edit("iokit/Kernel/IOPlatformExpert.cpp",
      MARK +
      "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
      "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n/* hw.machine (uname -m) and hw.model, as an Intel Mac reports them */\nbool\nIOLinux64Platform::getMachineName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"x86_64\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getModelName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
-     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus).\n\t * xnu.ko's /chosen linux64-cpus; this runs before linux64_x86_start_cpus() starts them, and only the first value counts. */\n\tunsigned int ncpu = 1;\n\tif (IORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane)) {\n\t\tOSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-cpus\"));\n\t\tif (d && d->getLength() == sizeof(uint32_t) && *(const uint32_t *)d->getBytesNoCopy() >= 1) {\n\t\t\tncpu = *(const uint32_t *)d->getBytesNoCopy();\n\t\t}\n\t\tchosen->release();\n\t}\n\tml_set_max_cpus(ncpu);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n" + PLATFORM_START_TAIL + "\n"
+     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus).\n\t * xnu.ko's /chosen linux64-cpus; this runs before linux64_x86_start_cpus() starts them, and only the first value counts. */\n\tunsigned int ncpu = 1;\n\tif (IORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane)) {\n\t\tOSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-cpus\"));\n\t\tif (d && d->getLength() == sizeof(uint32_t) && *(const uint32_t *)d->getBytesNoCopy() >= 1) {\n\t\t\tncpu = *(const uint32_t *)d->getBytesNoCopy();\n\t\t}\n\t\tchosen->release();\n\t}\n\tml_set_max_cpus(ncpu);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tlinux64_smc_setup(this);\t/* the OSK-only AppleSMC (see linux64_smc_start) */\n" + PLATFORM_START_TAIL + "\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
@@ -1048,9 +1048,8 @@ SMC_HELPERS = (MARK +
 edit("iokit/Kernel/IOPlatformExpert.cpp",
      MARK + "class IOLinux64Platform : public IOPlatformExpert {\n",
      SMC_HELPERS + MARK + "class IOLinux64Platform : public IOPlatformExpert {\n")
-edit("iokit/Kernel/IOPlatformExpert.cpp",
-     "\tpublishResource(\"IONVRAM\", this);\n",
-     "\tpublishResource(\"IONVRAM\", this);\n\tlinux64_smc_setup(this);\t/* LINUX64-X86: the OSK-only AppleSMC (see linux64_smc_start) */\n")
+# (IOLinux64Platform::start's linux64_smc_setup(this) call is inside that class's own edit above: a separate edit of the same
+# text made a re-run miss "already applied" and insert the class a second time)
 
 # ------------------------------------------------------------------- lapic_native.c
 # A hosted XNU must never touch the real APIC: Linux owns it (timer vector, LVTs, x2APIC mode, IPIs). XNU's timers and IPIs reach the
@@ -1752,5 +1751,25 @@ edit("bsd/kern/imageboot.c",
      "\t\t\t}\n"
      "\t\t}\n"
      "#endif\n")
+
+# ------------------------------------------------------------------- machine_cpu.h: spin loops hear IPIs
+# Hosted XNU kernel code always runs with the real IF off (interrupts are virtual): another CPU's IPI (linux64_ipi_pending)
+# is noticed only at a host call or where linux64_x86_ipi_poll() is called. On a Mac a spin loop with interrupts on takes
+# IPIs as they come; hosted it was deaf until its next host call. Seen on 2 CPUs (full macOS, ~1 in 10 boots, GUI): XNU CPU 0
+# sent an IPI, then made no host call for 64 s while CPU 1 waited in pmap_flush_tlbs for its TLB-flush response ("IPI
+# timeout, unresponsive CPU bitmap: 0x1" @pmap.c:3123). Nearly every XNU spin loop calls cpu_pause() (lock_wait_for_event,
+# the rw-lock and mp.c wait loops): hosted, it also answers a pending TLB-flush request (handle_pending_TLB_flushes, what
+# native spin loops with interrupts off already call; it only acts on this CPU's MP_TLB_FLUSH bit). It must NOT take the whole
+# IPI there (linux64_x86_ipi_poll): some code masks interrupts with a raw cli that the virtual flag does not see, and taking
+# the IPI handler inside such a region re-took a held thread lock ("hwlock ... recursively", 3 of 6 boots).
+edit("osfmk/i386/machine_cpu.h",
+     "static inline void\ncpu_pause(void)\n{\n\t__builtin_ia32_pause();\n}\n",
+     MARK +
+     "__BEGIN_DECLS\nextern unsigned long linux64_hook;\nextern unsigned int real_ncpus;\n__END_DECLS\n\n"
+     "static inline void\ncpu_pause(void)\n{\n\t__builtin_ia32_pause();\n"
+     "\t/* LINUX64-X86: hosted spin loops answer TLB shootdowns (no IPI reaches them). Only once a second CPU is registered:\n"
+     "\t * early boot spins before this CPU's cpu_data exists (testing linux64_hook alone hung every boot at kernel entry). */\n"
+     "\tif (linux64_hook && real_ncpus > 1) {\n"
+     "\t\thandle_pending_TLB_flushes();\n\t}\n}\n")
 
 print("x86 LINUX64 machine layer applied")

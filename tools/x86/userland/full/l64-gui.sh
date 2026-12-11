@@ -19,8 +19,9 @@ log "framebuffer driver up after ${i} s; restarting WindowServer"
 old=$(pgrep -x WindowServer)
 killall WindowServer 2>/dev/null
 # loginwindow already attached to the display-less WindowServer and does not reconnect to the new one (screen stays black,
-# loginwindow idle). Restarting it once the new WindowServer is up is not enough either: the first new loginwindow also stays
-# black (seen at 4 s and at 45 s after WindowServer), the second one draws Setup Assistant / the login screen. So restart twice.
+# loginwindow idle). A restarted loginwindow sometimes stays black too, forever (seen once, twice, three times in a row;
+# not a timeout: left alone 7 min it never drew), while the next one draws. Until setup is done, success shows as a Setup
+# Assistant process (Language Chooser / SetupAssistantSpringboard / Setup Assistant), so restart until one appears.
 i=0
 while [ $i -lt 30 ]; do
 	sleep 1
@@ -28,11 +29,20 @@ while [ $i -lt 30 ]; do
 	new=$(pgrep -x WindowServer)
 	[ -n "$new" ] && [ "$new" != "$old" ] && break
 done
+setup_up() { ps -A -o comm= 2>/dev/null | grep -q -E 'Language Chooser|SetupAssistantSpringboard|Setup Assistant'; }
 sleep 5
-killall loginwindow 2>/dev/null
-sleep 30
-killall loginwindow 2>/dev/null
-log "desktop started (WindowServer and loginwindow restarted)"
+try=0
+while [ $try -lt 8 ]; do
+	try=$((try + 1))
+	killall loginwindow 2>/dev/null
+	if [ -e /private/var/db/.AppleSetupDone ]; then
+		break		# set up: the login screen or a desktop has no such marker; one restart, as before
+	fi
+	i=0
+	while [ $i -lt 25 ] && ! setup_up; do sleep 1; i=$((i + 1)); done
+	setup_up && break
+done
+log "desktop started (WindowServer restarted, loginwindow restarted $try time(s))"
 i=0
 while [ $i -lt 40 ]; do
 	sleep 15

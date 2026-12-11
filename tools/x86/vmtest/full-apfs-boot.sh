@@ -41,7 +41,7 @@ fi
 cd "$HERE"
 [ -z "$OSK" ] && [ -f "$HOME/.config/xnulinux/osk.bin" ] && export OSK="$HOME/.config/xnulinux/osk.bin"
 kill "$(cat qemu.pid 2>/dev/null)" 2>/dev/null || true
-XEXTRA="boot_uuid=$UUID" BOOTARGS="rootdev=md0 rp0=file:///full.img -v l64rootrw=1" TRUSTCACHE=../tahoe/tc-full.bin \
+XEXTRA="boot_uuid=$UUID${FXEXTRA:+ $FXEXTRA}" BOOTARGS="rootdev=md0 rp0=file:///full.img -v l64rootrw=1" TRUSTCACHE=../tahoe/tc-full.bin \
 	QMEM=2815M CPUS=${CPUS:-2} GUI=${GUI:-} KC_FILE=../tahoe/kc_g83.kc RAM_MB=2304 HOSTDISK=../tahoe/outer.img ./run-shell.sh | tail -1
 sleep "${WAIT:-240}"
 log() { tr -d '\r' < serial.log; }
