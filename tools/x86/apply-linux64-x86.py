@@ -631,7 +631,11 @@ edit("osfmk/i386/trap.c",
      "\tipl = get_preemption_level();\n\n\t/*\n\t * Handle local APIC interrupts\n\t * else call platform expert for devices.\n\t */\n\thandled = lapic_interrupt(interrupt_num, state);\n\n\tif (!handled) {\n",
      "\tipl = get_preemption_level();\n\n" + MARK +
      "\tif (linux64_hook) {\n"
-     "\t\tlinux64_call2(LINUX64_CALL_PREEMPTED, user_mode ? 0 : 1, (unsigned long)interrupt_num);\n"
+     "\t\t/* Linux may run other tasks for seconds here: look idle to pmap so TLB shootdowns don't wait on this CPU\n"
+     "\t\t * (they queue for it and MARK_CPU_ACTIVE runs them), as linux64_x86_call_away() does. */\n"
+     "\t\tMARK_CPU_IDLE(cpu_number());\n"
+     "\t\tlinux64_call2(LINUX64_CALL_PREEMPTED, user_mode ? 0 : (rip ? rip : 1), (unsigned long)interrupt_num);\n"
+     "\t\tMARK_CPU_ACTIVE(cpu_number());\n"
      "\t\t" + "/* LINUX64-X86 */ " + "{\n"
      "\t\t\textern void linux64_x86_ipi_take(x86_saved_state_t *regs);\n"
      "\t\t\tlinux64_x86_ipi_take(state);\t/* the host interrupt may have been another CPU's kick */\n"
@@ -969,7 +973,7 @@ edit("iokit/Kernel/IOPlatformExpert.cpp",
      MARK +
      "class IOLinux64Platform : public IOPlatformExpert {\n\tOSDeclareDefaultStructors(IOLinux64Platform);\n\npublic:\n\tbool start(IOService * provider) APPLE_KEXT_OVERRIDE;\n\tbool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n\tbool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;\n};\n\n"
      "OSDefineMetaClassAndStructors(IOLinux64Platform, IOPlatformExpert);\n\n/* hw.target / hw.product: what IODTPlatformExpert answers on an Intel Mac without a bridge chip (libignition reads both) */\nbool\nIOLinux64Platform::getTargetName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getProductName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n/* hw.machine (uname -m) and hw.model, as an Intel Mac reports them */\nbool\nIOLinux64Platform::getMachineName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"x86_64\", maxLength);\n\treturn true;\n}\n\nbool\nIOLinux64Platform::getModelName(char * name, int maxLength)\n{\n\tstrlcpy(name, \"MacBookPro16,1\", maxLength);\n\treturn true;\n}\n\n"
-     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus).\n\t * xnu.ko's /chosen linux64-cpus; this runs before linux64_x86_start_cpus() starts them, and only the first value counts. */\n\tunsigned int ncpu = 1;\n\tif (IORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane)) {\n\t\tOSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-cpus\"));\n\t\tif (d && d->getLength() == sizeof(uint32_t) && *(const uint32_t *)d->getBytesNoCopy() >= 1) {\n\t\t\tncpu = *(const uint32_t *)d->getBytesNoCopy();\n\t\t}\n\t\tchosen->release();\n\t}\n\tml_set_max_cpus(ncpu);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tlinux64_smc_setup(this);\t/* the OSK-only AppleSMC (see linux64_smc_start) */\n" + PLATFORM_START_TAIL + "\n"
+     "extern \"C\" void ml_set_max_cpus(unsigned int);\n\nbool\nIOLinux64Platform::start(IOService * provider)\n{\n\tif (!IOPlatformExpert::start(provider)) {\n\t\treturn false;\n\t}\n\t/* what the ACPI CPU enumeration does on a Mac: commpage_init_cpu_capabilities() waits for it (ml_wait_max_cpus).\n\t * xnu.ko's /chosen linux64-cpus; this runs before linux64_x86_start_cpus() starts them, and only the first value counts. */\n\tunsigned int ncpu = 1;\n\tif (IORegistryEntry * chosen = IORegistryEntry::fromPath(\"/chosen\", gIODTPlane)) {\n\t\tOSData * d = OSDynamicCast(OSData, chosen->getProperty(\"linux64-cpus\"));\n\t\tif (d && d->getLength() == sizeof(uint32_t) && *(const uint32_t *)d->getBytesNoCopy() >= 1) {\n\t\t\tncpu = *(const uint32_t *)d->getBytesNoCopy();\n\t\t}\n\t\tchosen->release();\n\t}\n\tml_set_max_cpus(ncpu);\n\t/* IOKitInitializeTime() waits 30 s each for these; no RTC/NVRAM driver exists on a hosted machine (the host owns both) */\n\tpublishResource(\"IORTC\", this);\n\tpublishResource(\"IONVRAM\", this);\n\tlinux64_smc_setup(this);\t/* the OSK-only AppleSMC (see linux64_smc_start) */\n\tlinux64_vbl_setup();\t/* a vblank for the boot framebuffer (see linux64_fb_published) */\n" + PLATFORM_START_TAIL + "\n"
      "class IOPanicPlatform : IOPlatformExpert {\n")
 edit("iokit/KernelConfigTables.cpp",
      "    \"(\"\n    \"   {\"\n    \"     'IOClass'         = IOPanicPlatform;\"",
@@ -983,6 +987,139 @@ edit("iokit/KernelConfigTables.cpp",
 # personality retargeted from IOACPIPlatformDevice to IOPlatformDevice by tools/x86/kcpatch.py), and kcpatch jumps
 # AppleSMC::start and AppleSMCFamily::smcReadKey into linux64_smc_start / linux64_smc_read_key here. Every other key reads
 # as kSMCKeyNotFound; no halt/restart/panic actions and no user client, since no SMC hardware is behind it.
+# ------------------------------------------------------------------- IOPlatformExpert.cpp: a vblank for the boot framebuffer
+# The display is Apple's IONDRVFramebuffer driven by its built-in IOBootNDRV, which has no VBL interrupt service, so
+# IOFramebuffer::open()'s registerForInterruptType('vbl ') fails and handleVBL never runs: the framebuffer's shared memory
+# (vblTime/vblCount/vblDelta) never advances. Observed with it: ~2.5 s from a pointer move to the cursor on screen
+# (vmtest/latprobe.py) on idle CPUs, the input reaching XNU at once. This gives the first IONDRVFramebuffer a 60 Hz VBL from
+# a kernel timer: on its first publish its object gets a private copy of its vtable whose registerForInterruptType /
+# unregisterInterrupt / setInterruptState slots (346-348 in IONDRVSupport of 25G83, from the KC's own vtable symbols; 394
+# slots in all) take 'vbl ' when the NDRV has none and pass everything else to Apple's methods. -l64novbl turns it off.
+VBL_HELPERS = (
+     "#include <kern/thread_call.h>\n"
+     "#include <kern/clock.h>\n"
+     "\n"
+     "typedef void (*linux64_fb_proc)(OSObject *, void *);\n"
+     "typedef IOReturn (*linux64_fb_reg_t)(IOService *, uint32_t, linux64_fb_proc, OSObject *, void *, void **);\n"
+     "typedef IOReturn (*linux64_fb_unreg_t)(IOService *, void *);\n"
+     "typedef IOReturn (*linux64_fb_state_t)(IOService *, void *, uint32_t);\n"
+     "enum { L64_FB_SLOT_REG = 346, L64_FB_SLOT_UNREG = 347, L64_FB_SLOT_STATE = 348, L64_FB_SLOTS = 394 };\n"
+     "static struct {\n"
+     "\tIOService *fb;\n"
+     "\tlinux64_fb_proc proc;\n"
+     "\tOSObject *target;\n"
+     "\tvoid *ref;\n"
+     "\tvolatile bool on;\n"
+     "\tthread_call_t tc;\n"
+     "\tuint64_t interval, next, ticks;\n"
+     "\tlinux64_fb_reg_t reg;\n"
+     "\tlinux64_fb_unreg_t unreg;\n"
+     "\tlinux64_fb_state_t state;\n"
+     "} linux64_vbl;\n"
+     "\n"
+     "static void\n"
+     "linux64_vbl_tick(thread_call_param_t, thread_call_param_t)\n"
+     "{\n"
+     "\tlinux64_fb_proc proc = linux64_vbl.proc;\n"
+     "\n"
+     "\tif (linux64_vbl.on && proc) {\n"
+     "\t\tproc(linux64_vbl.target, linux64_vbl.ref);\t/* IOFramebuffer::handleVBL */\n"
+     "\t\tlinux64_vbl.ticks++;\n"
+     "\t}\n"
+     "\tif (!proc) {\n"
+     "\t\treturn;\t\t/* unregistered: stop */\n"
+     "\t}\n"
+     "\tuint64_t now = mach_absolute_time();\n"
+     "\tlinux64_vbl.next += linux64_vbl.interval;\n"
+     "\tif (linux64_vbl.next <= now) {\n"
+     "\t\tlinux64_vbl.next = now + linux64_vbl.interval;\n"
+     "\t}\n"
+     "\tthread_call_enter_delayed(linux64_vbl.tc, linux64_vbl.next);\n"
+     "}\n"
+     "\n"
+     "static IOReturn\n"
+     "linux64_fb_reg(IOService *self, uint32_t type, linux64_fb_proc proc, OSObject *target, void *ref, void **iref)\n"
+     "{\n"
+     "\tIOReturn r = linux64_vbl.reg(self, type, proc, target, ref, iref);\n"
+     "\n"
+     "\tif (r == kIOReturnSuccess || type != 'vbl ' || self != linux64_vbl.fb || linux64_vbl.proc || !proc || !iref) {\n"
+     "\t\treturn r;\n"
+     "\t}\n"
+     "\tlinux64_vbl.target = target;\n"
+     "\tlinux64_vbl.ref = ref;\n"
+     "\tlinux64_vbl.on = true;\n"
+     "\tlinux64_vbl.proc = proc;\n"
+     "\t*iref = &linux64_vbl;\n"
+     "\tlinux64_vbl.next = mach_absolute_time() + linux64_vbl.interval;\n"
+     "\tthread_call_enter_delayed(linux64_vbl.tc, linux64_vbl.next);\n"
+     "\tIOLog(\"linux64: display VBL: 60 Hz timer (the boot NDRV has no VBL service)\\n\");\n"
+     "\treturn kIOReturnSuccess;\n"
+     "}\n"
+     "\n"
+     "static IOReturn\n"
+     "linux64_fb_unreg(IOService *self, void *iref)\n"
+     "{\n"
+     "\tif (iref != (void *)&linux64_vbl) {\n"
+     "\t\treturn linux64_vbl.unreg(self, iref);\n"
+     "\t}\n"
+     "\tlinux64_vbl.on = false;\n"
+     "\tlinux64_vbl.proc = nullptr;\n"
+     "\treturn kIOReturnSuccess;\n"
+     "}\n"
+     "\n"
+     "static IOReturn\n"
+     "linux64_fb_state(IOService *self, void *iref, uint32_t state)\n"
+     "{\n"
+     "\tif (iref != (void *)&linux64_vbl) {\n"
+     "\t\treturn linux64_vbl.state(self, iref, state);\n"
+     "\t}\n"
+     "\tlinux64_vbl.on = (state != 0);\t/* kEnabledInterruptState */\n"
+     "\treturn kIOReturnSuccess;\n"
+     "}\n"
+     "\n"
+     "static bool\n"
+     "linux64_fb_published(void *, void *, IOService *svc, IONotifier *)\n"
+     "{\n"
+     "\tif (linux64_vbl.fb || !svc || strcmp(svc->getMetaClass()->getClassName(), \"IONDRVFramebuffer\") != 0) {\n"
+     "\t\treturn true;\n"
+     "\t}\n"
+     "\tvoid **vt = *(void ***)svc;\n"
+     "\tvoid **copy = (void **)IOMalloc((L64_FB_SLOTS + 2) * sizeof(void *));\n"
+     "\tthread_call_t tc = thread_call_allocate(linux64_vbl_tick, nullptr);\n"
+     "\n"
+     "\tif (!copy || !tc) {\n"
+     "\t\treturn true;\n"
+     "\t}\n"
+     "\tmemcpy(copy, vt - 2, (L64_FB_SLOTS + 2) * sizeof(void *));\t/* offset-to-top, RTTI, then the slots */\n"
+     "\tlinux64_vbl.reg = (linux64_fb_reg_t)vt[L64_FB_SLOT_REG];\n"
+     "\tlinux64_vbl.unreg = (linux64_fb_unreg_t)vt[L64_FB_SLOT_UNREG];\n"
+     "\tlinux64_vbl.state = (linux64_fb_state_t)vt[L64_FB_SLOT_STATE];\n"
+     "\tcopy[2 + L64_FB_SLOT_REG] = (void *)&linux64_fb_reg;\n"
+     "\tcopy[2 + L64_FB_SLOT_UNREG] = (void *)&linux64_fb_unreg;\n"
+     "\tcopy[2 + L64_FB_SLOT_STATE] = (void *)&linux64_fb_state;\n"
+     "\tnanoseconds_to_absolutetime(16666667ULL, &linux64_vbl.interval);\n"
+     "\tlinux64_vbl.tc = tc;\n"
+     "\tlinux64_vbl.fb = svc;\n"
+     "\t*(void ***)svc = copy + 2;\n"
+     "\tIOLog(\"linux64: display VBL hook on %s\\n\", svc->getName());\n"
+     "\treturn true;\n"
+     "}\n"
+     "\n"
+     "static void\n"
+     "linux64_vbl_setup(void)\n"
+     "{\n"
+     "\tint off = 0;\n"
+     "\n"
+     "\tif (PE_parse_boot_argn(\"-l64novbl\", &off, sizeof(off))) {\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\tOSDictionary *m = IOService::serviceMatching(\"IONDRVFramebuffer\");\n"
+     "\tif (m) {\n"
+     "\t\t(void)IOService::addMatchingNotification(gIOFirstPublishNotification, m, linux64_fb_published, nullptr, nullptr, 0);\n"
+     "\t\tm->release();\n"
+     "\t}\n"
+     "}\n"
+     "\n")
 SMC_HELPERS = (MARK +
      "static uint8_t linux64_osk[64];\n"
      "static bool linux64_osk_loaded;\n"
@@ -1044,7 +1181,7 @@ SMC_HELPERS = (MARK +
      "\t}\n"
      "\tOSSafeReleaseNULL(nub);\n"
      "}\n"
-     "\n")
+     "\n" + MARK + VBL_HELPERS)
 edit("iokit/Kernel/IOPlatformExpert.cpp",
      MARK + "class IOLinux64Platform : public IOPlatformExpert {\n",
      SMC_HELPERS + MARK + "class IOLinux64Platform : public IOPlatformExpert {\n")
@@ -1771,5 +1908,28 @@ edit("osfmk/i386/machine_cpu.h",
      "\t * early boot spins before this CPU's cpu_data exists (testing linux64_hook alone hung every boot at kernel entry). */\n"
      "\tif (linux64_hook && real_ncpus > 1) {\n"
      "\t\thandle_pending_TLB_flushes();\n\t}\n}\n")
+
+# ------------------------------------------------------------ pmap_internal.h: PV bit locks spin through cpu_pause()
+# bit_lock() (bit_routines.h) is a bare btl/jb spin that never calls cpu_pause(), so the TLB-flush answer above never runs
+# in it. pmap holds a PV-head bit lock while it waits in pmap_flush_tlbs for the other CPUs; a CPU spinning on that same lock
+# then never answers, and both wait forever. Seen on 2 CPUs at the login screen: XNU CPU 1 stuck in
+# pmap_remove_range_options at the inlined LOCK_PVH spin (bt/jb, found by an RCU-stall NMI reporting its RIP), CPU 0 in
+# pmap_flush_tlbs, then "IPI timeout, unresponsive CPU bitmap: 0x2" @pmap.c:3123. On a Mac the spinning CPU still takes the
+# flush IPI (interrupts are on there). Hosted, the PV and PV-hash locks spin with cpu_pause() between attempts.
+edit("osfmk/i386/pmap_internal.h",
+     "#define lock_pvh_pai(pai)       bit_lock(pai, (void *)pv_lock_table)\n",
+     MARK +
+     "#include <i386/machine_cpu.h>\n"
+     "static inline void\nlinux64_bit_lock(int bit, void *l)\n{\n"
+     "\tfor (;;) {\n"
+     "\t\tunsigned char was;\n"
+     "\t\t__asm__ volatile (\"lock btsl %2, %1\\n\\tsetc %0\" : \"=q\" (was), \"+m\" (*(volatile int *)l) : \"r\" (bit) : \"memory\", \"cc\");\n"
+     "\t\tif (!was) {\n\t\t\treturn;\n\t\t}\n"
+     "\t\tcpu_pause();\t/* hosted: answers a pending TLB flush while we wait */\n"
+     "\t}\n}\n"
+     "#define lock_pvh_pai(pai)       linux64_bit_lock(pai, (void *)pv_lock_table)\n")
+edit("osfmk/i386/pmap_internal.h",
+     "#define lock_hash_hash(hash)    bit_lock(hash, (void *)pv_hash_lock_table)\n",
+     "#define lock_hash_hash(hash)    linux64_bit_lock(hash, (void *)pv_hash_lock_table)\n")
 
 print("x86 LINUX64 machine layer applied")

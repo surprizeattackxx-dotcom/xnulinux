@@ -1398,7 +1398,17 @@ static void fki_file_sync_thunk(void *p)
 {
 	struct fki_file_args *a = p;
 
+	/*
+	 * vfs_fsync() sleeps: with interrupts and preemption on, as fki_file_rw_body does. Calling it from the hook's atomic
+	 * context logged "BUG: scheduling while atomic" (preempt_count 0x2) on every disk sync; the scheduler then reset the
+	 * count, so the next sleeping hook logged it again (0x0). On x86 the backtraces went out on a 115200-baud console and
+	 * held a CPU for seconds, which timed out the other XNU CPU's TLB-shootdown wait ("IPI timeout" @pmap.c).
+	 */
+	local_irq_enable();
+	preempt_enable();
 	a->ret = vfs_fsync(a->file, 0);
+	preempt_disable();
+	local_irq_disable();
 }
 
 /* Flush a host file to stable storage (fsync), from inside fki_enter() like fki_file_rw: 0 or -errno. */

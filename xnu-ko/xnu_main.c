@@ -1211,6 +1211,15 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_PREEMPTED) {		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
 #ifdef CONFIG_X86_64
+		if (a1 > 1) {	/* x86: an interrupt (an NMI: XNU's kernel runs with IF clear) found XNU's kernel at RIP a1 */
+			static unsigned long knmis;
+			knmis++;
+			if ((knmis & (knmis - 1)) == 0) {
+				logkv("xnu: NMI in XNU's kernel (an XNU CPU stuck with interrupts off?), count", knmis);
+				logkv("xnu:   interrupted RIP", a1);
+				logkv("xnu:   vector", a2);
+			}
+		}
 		x86_replay_vector(a2);		/* a2 = the vector XNU's IDT took (x86 only) */
 #endif
 		fki_yield();
