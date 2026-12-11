@@ -609,6 +609,14 @@ fki_u64 fki_phys_peek(fki_u64 pa)
 }
 EXPORT_SYMBOL(fki_phys_peek);
 
+/* Read len bytes of kernel memory without oopsing on a bad address (diagnostics: walking a foreign kernel's frame chain).
+ * 0, or -EFAULT. */
+int fki_read_nofault(void *dst, const void *src, unsigned long len)
+{
+	return copy_from_kernel_nofault(dst, src, len) ? -EFAULT : 0;
+}
+EXPORT_SYMBOL(fki_read_nofault);
+
 /* ---- contiguous memory and the top foreign window ---- */
 
 /*

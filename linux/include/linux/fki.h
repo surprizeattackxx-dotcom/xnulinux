@@ -108,6 +108,7 @@ int fki_fault_register(unsigned long lo, unsigned long hi, int (*handler)(unsign
 void fki_fault_unregister(void);
 /* Read 8 bytes of RAM by physical address (debugging: walking a foreign page table). */
 fki_u64 fki_phys_peek(fki_u64 pa);
+int fki_read_nofault(void *dst, const void *src, unsigned long len);
 /*
  * A host file as backing store (a foreign block device's image). fki_file_open is called from ordinary Linux context
  * and returns an opaque handle (NULL on failure) and the file's size. fki_file_rw is called from inside fki_enter():

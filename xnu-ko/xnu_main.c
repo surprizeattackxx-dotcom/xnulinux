@@ -1211,13 +1211,26 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_PREEMPTED) {		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
 #ifdef CONFIG_X86_64
-		if (a1 > 1) {	/* x86: an interrupt (an NMI: XNU's kernel runs with IF clear) found XNU's kernel at RIP a1 */
+		if (a1 > 1) {	/* x86: an NMI (XNU's kernel runs with IF clear) found XNU's kernel at a1 = u64 {rip, rbp, rsp} */
 			static unsigned long knmis;
 			knmis++;
 			if ((knmis & (knmis - 1)) == 0) {
+				unsigned long at[3] = { 0, 0, 0 }, fp, fr[2];
+				int n;
+
+				if (fki_read_nofault(at, (const void *)a1, sizeof(at)))
+					at[0] = at[1] = 0;
 				logkv("xnu: NMI in XNU's kernel (an XNU CPU stuck with interrupts off?), count", knmis);
-				logkv("xnu:   interrupted RIP", a1);
-				logkv("xnu:   vector", a2);
+				logkv("xnu:   interrupted RIP", at[0]);
+				logkv("xnu:   rsp", at[2]);
+				/* the frame-pointer chain: the host script symbolizes with the image slide */
+				for (fp = at[1], n = 0; n < 16 && fp >= 0xffffff8000000000UL && !(fp & 7); n++, fp = fr[0]) {
+					if (fki_read_nofault(fr, (const void *)fp, sizeof(fr)))
+						break;
+					logkv("xnu:   caller", fr[1]);
+					if (fr[0] <= fp)	/* the chain only goes up the stack */
+						break;
+				}
 			}
 		}
 		x86_replay_vector(a2);		/* a2 = the vector XNU's IDT took (x86 only) */
