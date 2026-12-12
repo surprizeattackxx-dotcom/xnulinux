@@ -219,6 +219,20 @@ module_param(fb_dump_ms, int, 0444);
 static int fb_vga, fb_vga_ms = 30;
 module_param(fb_vga, int, 0444);
 module_param(fb_vga_ms, int, 0444);
+
+/* XNU's hardware cursor (boot-arg -l64hwcur; LINUX64_CALL_CURSOR): IOFramebuffer gives it to us instead of WindowServer
+ * drawing it into the framebuffer, and fb_vga draws it over the picture. Layout = struct linux64_cursor in XNU. */
+#define CUR_MAX 128
+#define CUR_HDR 24
+struct xnu_cursor {
+	u32 seq;
+	s32 x, y;
+	u32 visible, width, height;
+	u32 pixels[CUR_MAX * CUR_MAX];	/* ARGB, not premultiplied; 0x00ffffff = invert */
+};
+static struct xnu_cursor cur;
+static unsigned long cur_gen;
+static DEFINE_SPINLOCK(cur_lock);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
@@ -1095,6 +1109,19 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (a1) fki_realtime(&((fki_u64 *)a1)[0], &((fki_u64 *)a1)[1]);
 		return 0;
 	}
+	if (call == LINUX64_CALL_CURSOR) {	/* XNU's hardware cursor changed: a2 bytes of it at a1 (0 = may we draw one?) */
+		unsigned long flags;
+
+		if (!fb_vga || !a1 || (a2 && a2 != CUR_HDR && a2 != sizeof(struct xnu_cursor)))
+			return 1;
+		if (a2) {
+			spin_lock_irqsave(&cur_lock, flags);
+			memcpy(&cur, (const void *)a1, a2);
+			cur_gen++;
+			spin_unlock_irqrestore(&cur_lock, flags);
+		}
+		return 0;
+	}
 	if (call == LINUX64_CALL_RANDOM) {	/* a1: a2 bytes from Linux's generator */
 		if (a1) fki_random((void *)a1, a2);
 		return 0;
@@ -1952,6 +1979,67 @@ static int fb_fn(void *arg)
 }
 
 static void *vga_thread;
+
+/* the hardware cursor over the VGA picture: the rectangle it was last drawn in (cur_w 0: none), and a private copy */
+static long cur_x0, cur_y0, cur_w, cur_h;
+static unsigned long cur_seen;
+static u32 *cur_px;		/* CUR_MAX * CUR_MAX pixels, then CUR_MAX for one output line */
+
+static void vga_cursor(void __iomem *lfb, const unsigned char *shadow, unsigned long row, bool hit)
+{
+	unsigned long flags, gen;
+	long cx, cy, cw, ch, x0, x1, y0, y1, r, c;
+	u32 vis, *line;
+
+	if (!cur_px)
+		cur_px = vzalloc((CUR_MAX * CUR_MAX + CUR_MAX) * 4);
+	if (!cur_px)
+		return;
+	line = cur_px + CUR_MAX * CUR_MAX;
+	spin_lock_irqsave(&cur_lock, flags);
+	gen = cur_gen;
+	cx = cur.x; cy = cur.y; cw = cur.width; ch = cur.height; vis = cur.visible;
+	if (cw > CUR_MAX || ch > CUR_MAX)
+		cw = ch = 0;
+	if (gen != cur_seen && cw && ch)
+		memcpy(cur_px, cur.pixels, cw * ch * 4);
+	spin_unlock_irqrestore(&cur_lock, flags);
+	if (gen == cur_seen && !hit)
+		return;
+	cur_seen = gen;
+	/* put back what the cursor covered */
+	for (r = 0; cur_w && r < cur_h; r++)
+		memcpy_toio((unsigned char __iomem *)lfb + (cur_y0 + r) * row + cur_x0 * 4,
+			    shadow + (cur_y0 + r) * row + cur_x0 * 4, cur_w * 4);
+	cur_w = 0;
+	if (!vis || !cw || !ch)
+		return;
+	x0 = cx < 0 ? 0 : cx; x1 = cx + cw > fb_width ? fb_width : cx + cw;
+	y0 = cy < 0 ? 0 : cy; y1 = cy + ch > fb_height ? fb_height : cy + ch;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	for (r = y0; r < y1; r++) {
+		const u32 *d = (const u32 *)(shadow + r * row);
+		const u32 *p = cur_px + (r - cy) * cw;
+
+		for (c = x0; c < x1; c++) {
+			u32 s = p[c - cx], dst = d[c], a = s >> 24, out;
+
+			if (a == 0)
+				out = (s & 0xffffff) == 0xffffff ? (~dst & 0xffffff) : dst;	/* invert, or clear */
+			else if (a == 0xff)
+				out = s & 0xffffff;
+			else
+				out = ((((s >> 16) & 0xff) * a + ((dst >> 16) & 0xff) * (255 - a)) / 255) << 16 |
+				      ((((s >> 8) & 0xff) * a + ((dst >> 8) & 0xff) * (255 - a)) / 255) << 8 |
+				      (((s & 0xff) * a + (dst & 0xff) * (255 - a)) / 255);
+			line[c - x0] = out;
+		}
+		memcpy_toio((unsigned char __iomem *)lfb + r * row + x0 * 4, line, (x1 - x0) * 4);
+	}
+	cur_x0 = x0; cur_y0 = y0; cur_w = x1 - x0; cur_h = y1 - y0;
+}
+
 static void vbe_write(u16 index, u16 value)
 {
 	outw(index, 0x1ce);
@@ -1986,17 +2074,23 @@ static int vga_fn(void *arg)
 	memset_io(lfb, 0, FB_SIZE);
 	logkv("xnu: fb_vga: framebuffer shown on the VM display, width", fb_width);
 	while (!fki_thread_should_stop()) {
+		bool hit = false;	/* a copied row went over the drawn cursor */
+
 		for (y = 0; y < (unsigned long)fb_height; y++) {
 			const unsigned char *s = src + y * row;
 			unsigned char *sh = shadow + y * row;
 			if (memcmp(s, sh, row)) {
 				memcpy(sh, s, row);
 				memcpy_toio((unsigned char __iomem *)lfb + y * row, sh, row);
+				if (cur_w && (long)y >= cur_y0 && (long)y < cur_y0 + cur_h)
+					hit = true;
 			}
 		}
+		vga_cursor(lfb, shadow, row, hit);
 		fki_msleep(fb_vga_ms);
 	}
 out:
+	if (cur_px) vfree(cur_px);
 	if (shadow) vfree(shadow);
 	if (lfb) iounmap(lfb);
 	pci_dev_put(pd);
