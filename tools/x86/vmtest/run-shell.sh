@@ -7,7 +7,7 @@
 cd /home/deck/xnulinux-build || exit 1
 [ -f "vmtest/${KC_FILE:-../tahoe/kc_real.kc}" ] || [ -f tahoe/kc_real.kc ] || { echo "no kernel collection"; exit 1; }
 ./sync.sh || exit 1
-export PATH="/home/deck/Documents/Default Project/toolchain/pahole/usr/bin:$PATH" LD_LIBRARY_PATH="/home/deck/Documents/Default Project/toolchain/pahole/usr/lib"
+export PATH="/home/deck/xnulinux-build/tools/gcc-root/usr/bin:/home/deck/Documents/Default Project/toolchain/pahole/usr/bin:$PATH" LD_LIBRARY_PATH="/home/deck/Documents/Default Project/toolchain/pahole/usr/lib"
 make -C kdir M=$PWD/modules/fki-ko modules 2>&1 | grep -E 'error|Error'
 make -C kdir M=$PWD/modules/xnu-ko KBUILD_EXTRA_SYMBOLS=$PWD/modules/fki-ko/Module.symvers KAFLAGS=-DXNU_DEBUGCON modules 2>&1 | grep -E 'error|Error|undefined'
 [ -f modules/xnu-ko/xnu.ko ] || { echo "MODULE BUILD FAILED"; exit 1; }

@@ -2098,4 +2098,19 @@ edit("osfmk/i386/machine_routines.c",
 # Not done: also trapping T_PREEMPT on the virtual IF. With it, the first login boot panicked in WKdm_compress_new on a
 # non-XNU address (CR2 0xffffffff8100010c), i.e. the hosted T_PREEMPT path (never exercised before) is not safe yet.
 
+# ------------------------------------------------------------------- pmap.c: kernel_map stays out of Linux's kernel range
+# IdlePDPT[510]/[511] (0xffffffff80000000 and up: Linux's kernel text and modules) are Linux's page tables, grafted in at
+# boot (see above), but kernel_map ran to VM_MAX_KERNEL_ADDRESS, and kmem_range_init places its shuffled claims up to the
+# map's end. On some boots a claim (the compressor's c_buffers in the one seen) landed there: XNU made page tables inside
+# Linux's PD pages, and the first write to Linux's read-only text faulted ("Kernel trap ... page fault" in
+# WKdm_compress_new, R12 = dest_buf = 0xffffffff81000000 = Linux _text, CR2 = _text + 0x10c). pmap_virtual_space() hands
+# virtual_end to kmem_init, so end the kernel's VA space below Linux's.
+edit("osfmk/x86_64/pmap.c",
+     "\tvirtual_end = (vm_offset_t)(VM_MAX_KERNEL_ADDRESS);\n",
+     "\tvirtual_end = (vm_offset_t)(VM_MAX_KERNEL_ADDRESS);\n"
+     + MARK +
+     "\tif (linux64_hook) {\n"
+     "\t\tvirtual_end = (vm_offset_t)0xFFFFFFFF7FFFEFFFUL;\t/* below IdlePDPT[510] (Linux's kernel text, modules) */\n"
+     "\t}\n")
+
 print("x86 LINUX64 machine layer applied")
